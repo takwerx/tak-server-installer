@@ -179,6 +179,8 @@ sudo ./Ubuntu_22.04_TAK_Server_install.sh
 ```
 
 
+> **Run this script on a new machine only.** If TAK Server is already installed, the Ubuntu script stops before it changes anything and says so. It never deletes the certificates of a server that is running, and it never puts an older TAK Server package over a newer one. **To update TAK Server, do not run this script.** Put the new `.deb` on the machine and run `sudo apt install ./takserver_<version>_all.deb`, then `sudo systemctl daemon-reload` and `sudo systemctl start takserver` (the update stops TAK Server and does not start it again; it answers about 90 seconds after the start). This keeps the certificates, the settings and the database. It is the Ubuntu step of TAK's own upgrade guide. To start over on purpose, run `sudo TAK_REINSTALL=yes ./Ubuntu_22.04_TAK_Server_install.sh`. The script first saves a copy of the certificates, settings and database in `/root/tak-backup-<date>` (only root can read it; `RESTORE.txt` in that folder says how to put it back). The certificates are then made new, so phones and computers that were enrolled must enroll again. The script also stops, before it changes anything, when TAK Server runs in Docker on the machine, when something already uses port 8089, 8443 or 8446, when a half-installed TAK Server is left (it says to run `sudo dpkg --configure -a`), and when there is no `.deb` in its folder. Leave only one `takserver*.deb` file in the script's folder.
+
 The script will prompt you for:
 
 STEP 1: Certificate Metadata
@@ -1275,13 +1277,13 @@ Certificates:
   (Entire directory - all .p12, .jks, .pem files)
 
 Database:
-  PostgreSQL database: takserver
+  PostgreSQL database: cot (owner: martiuser; there is no database named takserver)
 
 Backup PostgreSQL:
-  sudo -u postgres pg_dump takserver > takserver-backup.sql
+  sudo -u postgres pg_dump cot > tak-db-backup.sql
 
 Restore PostgreSQL:
-  sudo -u postgres psql takserver < takserver-backup.sql
+  sudo -u postgres psql cot < tak-db-backup.sql
 
 Guard Dog Configuration:
   /opt/tak-guarddog/
@@ -1815,10 +1817,10 @@ Connection refused:
    Ubuntu 22.04: systemctl status postgresql
 
 2. Verify database exists:
-   sudo -u postgres psql -l | grep takserver
+   sudo -u postgres psql -l | grep cot
 
 3. Test connection:
-   sudo -u postgres psql takserver
+   sudo -u postgres psql cot
 
 4. Check pg_hba.conf:
    Rocky Linux 9 / RHEL 9: /var/lib/pgsql/15/data/pg_hba.conf
@@ -1840,7 +1842,7 @@ Database corruption:
 3. Run vacuum:
    sudo -u postgres vacuumdb --all --analyze
 4. Check for corruption:
-   sudo -u postgres pg_dump takserver > /dev/null
+   sudo -u postgres pg_dump cot > /dev/null
 5. Restore from backup if needed
 
 Email not arriving:
@@ -2091,16 +2093,16 @@ Check status:
   Ubuntu 22.04: systemctl status postgresql
 
 Connect to database:
-  sudo -u postgres psql takserver
+  sudo -u postgres psql cot
 
 List databases:
   sudo -u postgres psql -l
 
 Backup database:
-  sudo -u postgres pg_dump takserver > backup.sql
+  sudo -u postgres pg_dump cot > backup.sql
 
 Restore database:
-  sudo -u postgres psql takserver < backup.sql
+  sudo -u postgres psql cot < backup.sql
 
 Vacuum database:
   sudo -u postgres vacuumdb --all --analyze

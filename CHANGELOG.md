@@ -2,6 +2,32 @@
 
 What changed for people running these scripts. Newest first.
 
+## v1.0.5 (Mon Nov 30, 2026)
+
+The Ubuntu install script no longer touches a TAK Server that is already installed, TAK Server is never left stopped by the certificate scripts, and the Docker install works again with an older TAK Server 5.8 ZIP.
+
+### Changed (read this before you update)
+- **The Ubuntu install script (`Ubuntu_22.04_TAK_Server_install.sh`) is for a new machine only.** On a machine that already has TAK Server (also half installed, left over in `/opt/tak`, or running in Docker) it now stops before it changes anything, and says what to do. Before, a second run deleted every certificate with no copy, and enrolled phones no longer matched the server.
+  - To update TAK Server, do not run this script. Put the new `.deb` in a folder and run `sudo apt install ./takserver_<version>_all.deb`, then `sudo systemctl daemon-reload` and `sudo systemctl start takserver`. The update stops TAK Server and does not start it; it answers about 90 seconds after the start.
+  - To start over on purpose: `sudo TAK_REINSTALL=yes ./Ubuntu_22.04_TAK_Server_install.sh`. The script first saves the certificates, settings and database in `/root/tak-backup-<date>`, with a `RESTORE.txt` that says how to put them back. Phones must enroll again.
+  - An older TAK Server `.deb` over a newer server is refused. Two `.deb` files in the folder, no `.deb`, a busy port 8089, 8443 or 8446, or another PostgreSQL on the machine also stop the script before any change.
+
+### Fixed
+- Ubuntu install script: `CoreConfig.xml` gets one `certificateSigning` block, not one more on every run. The firewall step opens the port `sshd` really uses (before, only port 22), so a server with SSH on another port is no longer locked out.
+- Ubuntu Caddy script: TAK Server is no longer left stopped if the script stops on an error (no DNS record yet, no certificate). It starts TAK Server again on the way out. It stops before it changes `CoreConfig.xml` if the keystore cannot be made, and saves your existing Caddyfile and `CoreConfig.xml` as `.backup-<date>` files first.
+- Certificate renewal (the Caddy script, the Hardening script and `patches/fix-caddy-renewal.sh`): the new keystore is built beside the old one and swapped in only when it works. Before, the old keystore was deleted first, so a failed renewal could leave TAK Server with no keystore and port 8446 down, with a "renewed" mail. A failed renewal now keeps the old keystore and says so. Each run of `patches/fix-caddy-renewal.sh` keeps its own backup of your renewal job.
+- Hardening script: the PostgreSQL guard dog now asks PostgreSQL itself (on Ubuntu the `postgresql` unit stays "active" when the database is stopped, so the old guard dog never saw it). A failed SSH port change puts SSH back to port 22 and carries on.
+- Docker install: running it again after you removed the old containers no longer stops at the certificate step with a half-built server. The old `tak/` and `tak-db-data` folders are renamed to `tak.old-<date and time>` and `tak-db-data.old-<date and time>` and the install starts clean. Nothing is deleted: move the folders back to restore the old install.
+- Docker install with an older TAK Server 5.8 ZIP (for example `takserver-docker-hardened-5.8-RELEASE-75.zip`): no longer stops with `Could not depsolve transaction`. If the first image build fails with that error, the installer builds once more from a copy of the Dockerfile with `microdnf update --nobest`. Your ZIP's own Dockerfile is not changed. The newest ZIP builds as before.
+- `docker/tak-docker-fix-wal.sh` on an install that is already fixed says `WAL archiving is already set to /bin/true. Nothing to fix.`
+- Guide: the backup, restore and check commands named a database `takserver`. TAK Server's database is `cot`. Fixed everywhere.
+
+### Installed before this version?
+- **Ubuntu `.deb` install:** run `git pull`. The install script changes only matter for a new machine. Nothing to run on a server that works.
+- **Certificate renewal:** the renewal job on your server is the old one. Run `patches/fix-caddy-renewal.sh` again (the command is in the README) to replace it.
+- **Hardening:** run the Hardening script again to get the PostgreSQL guard dog and the SSH and email changes.
+- **Docker:** `git pull`. Nothing else to run (the fixes are in the installer).
+
 ## v1.0.4 (Thu Nov 19, 2026)
 
 Docker installs of TAK Server 5.8 no longer fill the disk with database log files, the installer takes the TAK ZIP's path, and it warns about small machines.
