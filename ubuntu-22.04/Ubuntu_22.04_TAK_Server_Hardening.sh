@@ -479,7 +479,8 @@ configure_postfix_relay() {
 
     # SASL auth
     if [ "$AUTH_REQUIRED" = "yes" ]; then
-        echo "[${SMTP_HOST}]:${SMTP_PORT} ${SMTP_USER}:${SMTP_PASS}" > /etc/postfix/sasl_passwd
+        # umask first, so the file never exists with a wider mode than 600
+        ( umask 077; echo "[${SMTP_HOST}]:${SMTP_PORT} ${SMTP_USER}:${SMTP_PASS}" > /etc/postfix/sasl_passwd )
         chmod 600 /etc/postfix/sasl_passwd
         postmap /etc/postfix/sasl_passwd
 
@@ -546,6 +547,17 @@ if [ "$EMAIL_METHOD" = "1" ]; then
         3) ENCRYPTION_MODE="NONE" ;;
         *) echo "Invalid choice"; exit 1 ;;
     esac
+
+    if [ "$ENCRYPTION_MODE" = "NONE" ]; then
+        echo ""
+        echo "WARNING: with no encryption, every alert mail, and the SMTP user name and password, cross the network in clear text."
+        echo "         Anyone on the path can read them. Use STARTTLS or SMTPS unless the SMTP server is on this machine or a private network."
+        read -r -p "Type YES to continue with no encryption, or press Enter to stop: " NO_TLS_OK
+        if [ "$NO_TLS_OK" != "YES" ]; then
+            echo "Cancelled. Run the script again and choose STARTTLS or SMTPS."
+            exit 1
+        fi
+    fi
 
     read -p 'Require TLS certificate verification? (y/n): ' TLS_VERIFY_CHOICE
     if [[ "$TLS_VERIFY_CHOICE" =~ ^[Yy]$ ]]; then
@@ -620,7 +632,8 @@ elif [ "$EMAIL_METHOD" = "2" ]; then
         fi
     done
 
-    read -p 'Gmail app password (16 characters with spaces): ' GMAIL_APP_PASSWORD
+    read -r -s -p 'Gmail app password (16 characters with spaces; nothing shows while you type): ' GMAIL_APP_PASSWORD
+    echo ""
     GMAIL_APP_PASSWORD=$(echo "$GMAIL_APP_PASSWORD" | tr -d ' ')
 
     # Call unified function with Gmail defaults
@@ -1623,7 +1636,9 @@ ALERT_SENT_FILE="/var/lib/takguard/cert_alert_sent"
 # Check if Let's Encrypt cert exists
 if [ -f "/opt/tak/certs/files/takserver-le.jks" ]; then
   # Extract cert from JKS
-  TEMP_CERT="/tmp/takserver-le-temp.pem"
+  # A new name each run, made by mktemp (owner-only), in a root-only folder, so no other user can plant a file or link there.
+  TEMP_CERT=$(mktemp /var/lib/takguard/cert-watch.XXXXXX) || exit 1
+  trap 'rm -f "$TEMP_CERT"' EXIT
   keytool -exportcert -keystore /opt/tak/certs/files/takserver-le.jks -storepass atakatak -alias takserver -rfc > "$TEMP_CERT" 2>/dev/null
   
   if [ -f "$TEMP_CERT" ]; then
@@ -1721,6 +1736,7 @@ echo "=========================================="
 cat > /opt/tak-guarddog/tak-health-endpoint.py << 'EOFHEALTH'
 #!/usr/bin/env python3
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import os
 import subprocess
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -1792,22 +1808,48 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.wfile.write(b'Not Found\n')
 
 if __name__ == '__main__':
-    server = HTTPServer(('0.0.0.0', 8080), HealthHandler)
+    # The address comes from tak-health.service. The default is this machine only.
+    server = HTTPServer((os.environ.get('TAK_HEALTH_BIND', '127.0.0.1'), 8080), HealthHandler)
     server.serve_forever()
 EOFHEALTH
 
-chmod +x /opt/tak-guarddog/tak-health-endpoint.py
+chmod 755 /opt/tak-guarddog/tak-health-endpoint.py
+# The service runs as nobody: it must be able to open the folder (traverse only, nobody cannot list it)
+chmod o+x /opt/tak-guarddog
 
 echo "✓ Health check endpoint script created"
 
-# Create systemd service for health endpoint
-cat > /etc/systemd/system/tak-health.service << 'EOF'
+# The health check listens on this machine only, unless the operator wants an outside monitor (UptimeRobot and similar)
+# to reach it. Only then does it listen on every address and does ufw open port 8080. Set TAK_HEALTH_PUBLIC=yes or no to
+# skip the question (for an unattended run). No answer means no.
+# BEGIN health_public
+HEALTH_PUBLIC="${TAK_HEALTH_PUBLIC:-}"
+if [ -z "$HEALTH_PUBLIC" ]; then
+    echo ""
+    echo "The health check answers 'TAK Server: Healthy' or 'Unhealthy' on port 8080."
+    echo "An outside monitor (for example UptimeRobot) can only reach it if port 8080 is open to the internet."
+    read -r -p "Open port 8080 so an outside monitor can reach the health check? [y/N]: " HEALTH_PUBLIC || HEALTH_PUBLIC=""
+fi
+case "$HEALTH_PUBLIC" in
+    y|Y|yes|YES|Yes) HEALTH_PUBLIC=yes; HEALTH_BIND="0.0.0.0" ;;
+    *)               HEALTH_PUBLIC=no;  HEALTH_BIND="127.0.0.1" ;;
+esac
+# END health_public
+
+# Create systemd service for health endpoint. It runs as an account with no privileges: the checks only read.
+cat > /etc/systemd/system/tak-health.service << EOF
 [Unit]
 Description=TAK Server Health Check Endpoint
 After=network.target takserver.service
 
 [Service]
 Type=simple
+User=nobody
+Environment=TAK_HEALTH_BIND=${HEALTH_BIND}
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
 ExecStart=/usr/bin/python3 /opt/tak-guarddog/tak-health-endpoint.py
 Restart=always
 RestartSec=10
@@ -1818,15 +1860,20 @@ EOF
 
 systemctl daemon-reload
 systemctl enable tak-health.service
-systemctl start tak-health.service
+systemctl restart tak-health.service
 
-# Open firewall for health check port
-ufw allow 8080/tcp
-
-
-echo "✓ Health check endpoint running on port 8080"
+if [ "$HEALTH_PUBLIC" = "yes" ]; then
+    # Open firewall for health check port
+    ufw allow 8080/tcp
+    echo "✓ Health check endpoint running on port 8080, open to outside monitors"
+    echo "  Configure UptimeRobot: http://YOUR-IP-OR-FQDN:8080/health"
+else
+    # A rule from an earlier run of this script stays until it is removed
+    ufw delete allow 8080/tcp > /dev/null 2>&1 || true
+    echo "✓ Health check endpoint running on port 8080, this machine only (port 8080 stays closed)"
+    echo "  To let an outside monitor reach it later, run this script again and answer y."
+fi
 echo "  Test locally: curl http://localhost:8080/health"
-echo "  Configure UptimeRobot: http://YOUR-IP-OR-FQDN:8080/health"
 
 echo ""
 echo "=========================================="
@@ -1997,6 +2044,7 @@ cat > /etc/logrotate.d/takserver << 'EOF'
     compress
     delaycompress
     notifempty
+    su tak tak
     create 0644 tak tak
     sharedscripts
     postrotate
@@ -2093,7 +2141,7 @@ echo "     tail -f /var/log/takguard/restarts.log"
 echo ""
 echo "  6. Set up external monitoring with UptimeRobot:"
 echo "     - Create account at uptimerobot.com"
-echo "     - Add HTTP monitor for http://YOUR-IP-OR-FQDN:8080/health"
+echo "     - Add HTTP monitor for http://YOUR-IP-OR-FQDN:8080/health (only if you opened port 8080 at the health check question)"
 echo "       (Returns 200 if TAK healthy, 503 if wedged/broken)"
 echo "     - Add Ping monitor for YOUR-IP (server alive check)"
 echo "     - Configure email/SMS alerts in UptimeRobot"

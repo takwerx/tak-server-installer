@@ -672,7 +672,7 @@ sed -i "s|password=\"\"|password=\"${DB_PASS}\"|g" tak/CoreConfig.xml
 # If there's already a password placeholder like password="YourPasswordHere"
 sed -i "s|password=\"YourPasswordHere\"|password=\"${DB_PASS}\"|g" tak/CoreConfig.xml
 
-log "Database password set: ${DB_PASS}"
+log "Database password set (it is shown once, in the summary at the end)"
 log "CoreConfig.xml ready"
 
 # Certificate enrollment on 8446 (ops #703). Without a <certificateSigning> block in CoreConfig.xml, 8446 answers
@@ -1211,6 +1211,8 @@ step "13: Fix File Permissions"
 # must read the CA key to sign a certificate (with the owner-only mode it fails with "Permission denied" and still exits 0).
 # Group 0 on the host is root only, so no other host user can read the keys. (ops #753)
 CERT_UID=$(id -u)
+# Started with sudo: hand the files to the user who typed sudo, not to a guessed uid 1000 (ops #2487)
+[ "$CERT_UID" -eq 0 ] && CERT_UID=${SUDO_UID:-0}
 [ "$CERT_UID" -eq 0 ] && CERT_UID=1000
 $DOCKER exec -u root "$TAK_CONTAINER" bash -c \
     "chown -R ${CERT_UID}:0 /opt/tak/certs/files/ && chmod g+rwx /opt/tak/certs/files/ && find /opt/tak/certs/files -maxdepth 1 -name '*.key' -exec chmod g+r {} +"

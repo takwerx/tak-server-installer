@@ -2,7 +2,10 @@
 # Fix TAK Server cert renewal - stops unnecessary Caddy stop/start
 # Caddy now runs permanently and renews certs automatically
 #
-# Run: curl -sL https://raw.githubusercontent.com/takwerx/tak-server-installer/main/patches/fix-caddy-renewal.sh | sudo bash
+# Run: download it, read it, then run the file (see patches/README.MD):
+#   curl -fsSLo fix-caddy-renewal.sh https://raw.githubusercontent.com/takwerx/tak-server-installer/main/patches/fix-caddy-renewal.sh
+#   less fix-caddy-renewal.sh
+#   sudo bash fix-caddy-renewal.sh
 
 set -e
 

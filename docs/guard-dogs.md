@@ -275,7 +275,7 @@ All guard dog scripts are in:
 ├── tak-oom-watch.sh           # OOM detector
 ├── tak-disk-watch.sh          # Disk space monitor
 ├── tak-cert-watch.sh          # Certificate expiry
-└── tak-health-endpoint.py     # Health endpoint (port 8080)
+└── tak-health-endpoint.py     # Health endpoint (port 8080, 127.0.0.1 by default, runs as nobody)
 ```
 
 ### State Files
