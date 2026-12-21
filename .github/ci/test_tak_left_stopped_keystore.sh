@@ -134,6 +134,29 @@ not_changed() {  # the old layout is as old_layout left it: no new script, no co
     [ -f "$R/$OLD_REL" ] && [ ! -e "$R/$NEW_REL" ] && [ ! -e "$R/var/backups" ] && grep -qx "ExecStart=$R/$OLD_REL" "$R/$UNIT_REL" \
         && ! grep -q '^daemon-reload$' "$FAKE_LOG"
 }
+# Three more states an install from before can be in. RUN is a function that runs the script on $R and sets rc.
+state_cases() {  # NAME RUN
+    local name="$1" run="$2" copy
+    # an earlier run stopped half way: the new script is there, the old one too, the unit still runs the old one
+    new_root; make_cert; old_layout
+    mkdir -p "$R/usr/local/sbin"
+    printf '#!/bin/bash\nTAK_DOMAIN="tak.example.com"\nfor email in ops@example.com; do :; done\n' > "$R/$NEW_REL"; chmod 755 "$R/$NEW_REL"
+    "$run"
+    if [ "$rc" -eq 0 ] && moved; then ok "$name: both scripts there (an earlier run stopped half way): this run finishes the move"
+    else fail "$name: both scripts there (rc $rc, new script mode $(mode_of "$R/$NEW_REL"), $(grep ExecStart "$R/$UNIT_REL"), old script: $([ -e "$R/$OLD_REL" ] && echo there || echo gone))"; fi
+    # no unit file (the operator runs the script from cron or by hand)
+    new_root; make_cert; old_layout; rm -f "$R/$UNIT_REL"
+    "$run"
+    if [ "$rc" -eq 0 ] && [ -f "$R/$NEW_REL" ] && [ "$(mode_of "$R/$NEW_REL")" = "700" ] && [ ! -e "$R/$OLD_REL" ] && [ ! -e "$R/$UNIT_REL" ] \
+        && ! grep -q '^daemon-reload$' "$FAKE_LOG"; then ok "$name: no unit file: the script still moves, no unit file is made"
+    else fail "$name: no unit file (rc $rc, new script mode $(mode_of "$R/$NEW_REL" 2>/dev/null || echo none), old script: $([ -e "$R/$OLD_REL" ] && echo there || echo gone), unit: $([ -e "$R/$UNIT_REL" ] && echo made || echo none))"; fi
+    # a copy that the patch of before left in TAK Server's folder
+    new_root; make_cert; old_layout
+    copy="$R/$OLD_REL.backup.20260101"; echo 'copy of before' > "$copy"
+    "$run"
+    if [ "$rc" -eq 0 ] && moved && [ "$(cat "$copy" 2>/dev/null)" = 'copy of before' ]; then ok "$name: a copy from an earlier patch run in TAK Server's folder: the move is done, the copy is not touched"
+    else fail "$name: a copy from an earlier patch run (rc $rc, copy: $(cat "$copy" 2>/dev/null || echo GONE))"; fi
+}
 last_line() { grep -n "$1" "$FAKE_LOG" | tail -n 1 | cut -d: -f1; }
 tak_running_at_end() {  # a "start takserver" after the last "stop takserver"
     local st sp; st=$(last_line '^start takserver$'); sp=$(last_line '^stop takserver$')
@@ -284,6 +307,7 @@ new_root; make_cert; h_step
 if [ "$rc" -eq 0 ] && [ ! -e "$R/$NEW_REL" ] && grep -q "Let's Encrypt not configured" "$R/h-step.out"; then
     ok "hardening script: no renewal script (the Caddy setup was not run): step skipped as before"
 else fail "hardening script: no renewal script (rc $rc)" "$(tail -n 3 "$R/h-step.out")"; fi
+state_cases "hardening script" h_step
 
 # ---- 4. the patch script's renewal job (it needs GNU grep -oP, so it runs where that exists: CI, the Linux test boxes) ----
 if echo 'for email in a@b; do' | grep -oP '(?<=for email in ).*?(?=;)' > /dev/null 2>&1; then
@@ -336,6 +360,8 @@ if echo 'for email in a@b; do' | grep -oP '(?<=for email in ).*?(?=;)' > /dev/nu
     new_root; make_cert; sandbox "$REPO/$PATCH" "$R/patch.sh"; PATH="$bin:$PATH" bash "$R/patch.sh" > "$R/patch.out" 2>&1; rc=$?
     if [ "$rc" -ne 0 ] && [ ! -e "$R/$NEW_REL" ] && grep -q 'No renewal script found' "$R/patch.out"; then ok "patch script: no renewal script: stops with its message"
     else fail "patch script: no renewal script (rc $rc)" "$(tail -n 3 "$R/patch.out")"; fi
+    p_run() { sandbox "$REPO/$PATCH" "$R/patch.sh"; PATH="$bin:$PATH" bash "$R/patch.sh" > "$R/patch.out" 2>&1; rc=$?; }
+    state_cases "patch script" p_run
 else
     echo "skip patch script run: this grep has no -P (the CI runner and the Linux boxes do)"
 fi
