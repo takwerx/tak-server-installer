@@ -130,9 +130,14 @@ cat >> /usr/local/sbin/takserver-renew-letsencrypt.sh << EOFRENEWAL
 if [ ! -f "\$CERT_DIR/\$TAK_DOMAIN.crt" ] || [ ! -f "\$CERT_DIR/\$TAK_DOMAIN.key" ]; then
     log "ERROR: Certificate files not found for \$TAK_DOMAIN"
     
-    for email in $ALERT_EMAILS; do
-        echo -e "TAK Server cert renewal check FAILED!\n\nTime: \$(date -u '+%Y-%m-%d %H:%M:%S')\nDomain: \$TAK_DOMAIN\nCert files not found in \$CERT_DIR\n\nCheck: ls -la \$CERT_DIR" | mail -s "TAK Certificate Renewal FAILED" "\$email"
-    done
+    # The alert needs the mail command. A box with no mail command gets a line in the log instead (ops #2523).
+    if command -v mail > /dev/null 2>&1; then
+        for email in $ALERT_EMAILS; do
+            echo -e "TAK Server cert renewal check FAILED!\n\nTime: \$(date -u '+%Y-%m-%d %H:%M:%S')\nDomain: \$TAK_DOMAIN\nCert files not found in \$CERT_DIR\n\nCheck: ls -la \$CERT_DIR" | mail -s "TAK Certificate Renewal FAILED" "\$email"
+        done
+    else
+        log "No alert email sent: the mail command is not installed on this box."
+    fi
     exit 1
 fi
 
@@ -156,10 +161,14 @@ systemctl restart takserver
 
 log "Certificate keystore rebuilt and TAK Server restarted."
 
-# Success email
-for email in $ALERT_EMAILS; do
-    echo -e "TAK Server Let's Encrypt certificate was automatically renewed.\n\nTime: \$(date -u '+%Y-%m-%d %H:%M:%S')\nDomain: \$TAK_DOMAIN\n\nOnly TAK Server was restarted. Caddy and all other services stayed running.\nNo action required." | mail -s "TAK Server Certificate Renewed" "\$email"
-done
+# Success email (only when the box has the mail command; with none, the job ends with status 0 and a line in the log, ops #2523)
+if command -v mail > /dev/null 2>&1; then
+    for email in $ALERT_EMAILS; do
+        echo -e "TAK Server Let's Encrypt certificate was automatically renewed.\n\nTime: \$(date -u '+%Y-%m-%d %H:%M:%S')\nDomain: \$TAK_DOMAIN\n\nOnly TAK Server was restarted. Caddy and all other services stayed running.\nNo action required." | mail -s "TAK Server Certificate Renewed" "\$email"
+    done
+else
+    log "No alert email sent: the mail command is not installed on this box."
+fi
 EOFRENEWAL
 
 # Point the timer's unit at the script in /usr/local/sbin, then remove the copy in TAK Server's folder
