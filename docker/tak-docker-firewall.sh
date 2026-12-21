@@ -176,11 +176,30 @@ hooked_first() {
     "$1" -w -S "$HOOK" 2>/dev/null | grep -m1 '^-A' | grep -q -- "-j $CHAIN"
 }
 
+# v6_proxy_scan: a docker-proxy listening on [::] is an ordinary listener. DOCKER-USER never sees it, with or without
+# our chain, so a port that is not in the wanted list is reachable over IPv6 unless the host firewall (ufw) stops it.
+# Sets rc (a variable of check) to 1 when such a port is exposed.
+v6_proxy_scan() {
+    local port
+    for port in $(ss -H -ltnp 2>/dev/null | proxy_ports v6 || true); do
+        if printf '%s\n' "$want" | grep -qx "$port"; then
+            continue
+        fi
+        if ufw_active; then
+            echo "ok   IPv6: docker-proxy listens on [::]:$port; ufw is active and sees it (INPUT)"
+        else
+            echo "FAIL IPv6: docker-proxy listens on [::]:$port and no ufw is active: anyone can reach it. Bind it to 127.0.0.1 or turn on ufw"
+            rc=1
+        fi
+    done
+}
+
 # check [PORT...]: read-only report. ok = fine, warn = look at it, FAIL = a published port is exposed.
 check() {
     check_ports "$@"
-    local rc=0 tool fam want have port ports
+    local rc=0 tool fam want have port ports proxy6
     want=$(printf '%s\n' "$@" | sed '/^$/d' | sort -un)
+    proxy6=$(ss -H -ltnp 2>/dev/null | proxy_ports v6 || true)
     for tool in iptables ip6tables; do
         fam=IPv4
         [ "$tool" = ip6tables ] && fam=IPv6
@@ -191,18 +210,7 @@ check() {
                 continue
             fi
             echo "ok   $fam: Docker has no ip6tables $HOOK chain, so IPv6 ports go through docker-proxy (and the host firewall)"
-            ports=$(ss -H -ltnp 2>/dev/null | proxy_ports v6 || true)
-            for port in $ports; do
-                if printf '%s\n' "$want" | grep -qx "$port"; then
-                    continue
-                fi
-                if ufw_active; then
-                    echo "ok   $fam: docker-proxy listens on [::]:$port; ufw is active and sees it (INPUT)"
-                else
-                    echo "FAIL $fam: docker-proxy listens on [::]:$port and no ufw is active: anyone can reach it. Bind it to 127.0.0.1 or turn on ufw"
-                    rc=1
-                fi
-            done
+            v6_proxy_scan
             continue
         fi
         if hooked_first "$tool"; then
@@ -228,9 +236,12 @@ check() {
             fi
         done
         for port in $want; do
-            printf '%s\n' "$ports" | grep -qx "$port" \
-                || echo "warn $fam: port $port is allowed but Docker publishes nothing on it"
+            printf '%s\n' "$ports" | grep -qx "$port" && continue
+            # IPv6 ports that docker-proxy serves are published too; the chain does not see them.
+            if [ "$tool" = ip6tables ] && printf '%s\n' "$proxy6" | grep -qx "$port"; then continue; fi
+            echo "warn $fam: port $port is allowed but Docker publishes nothing on it"
         done
+        [ "$tool" = ip6tables ] && v6_proxy_scan
     done
     return "$rc"
 }

@@ -209,6 +209,30 @@ out=$(fw_run check 8089 8443 8446); rc=$?
 if [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q 'FAIL IPv6: TAK-DOCKER-FW is not the first rule'; then ok "check: IPv6 DOCKER-USER with no hook is a failure"; \
 else fail "check: an unhooked IPv6 chain must fail (exit $rc)" "$out"; fi
 
+# The box seen in the stranger test (ops #2493): Docker has an ip6tables chain with no IPv6 NAT, so IPv6 ports go
+# through docker-proxy, which the chain never sees. A port that is not wanted (7777) is open over IPv6.
+fx_reset
+touch "$stubs/ip6tables.hook" "$stubs/ip6tables.chain"
+cp "$stubs/iptables.docker-user" "$stubs/ip6tables.docker-user"
+cp "$stubs/iptables.fw" "$stubs/ip6tables.fw"
+printf '%s\n' '-N DOCKER' > "$stubs/ip6tables.nat"
+printf '%s\n' \
+  'LISTEN 0 4096 [::]:8089 [::]:* users:(("docker-proxy",pid=12,fd=4))' \
+  'LISTEN 0 4096 [::]:8443 [::]:* users:(("docker-proxy",pid=15,fd=4))' \
+  'LISTEN 0 4096 [::]:8446 [::]:* users:(("docker-proxy",pid=16,fd=4))' \
+  'LISTEN 0 4096 [::]:7777 [::]:* users:(("docker-proxy",pid=17,fd=4))' > "$stubs/ss"
+out=$(fw_run check 8089 8443 8446); rc=$?
+if [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q 'FAIL IPv6: docker-proxy listens on \[::\]:7777 and no ufw is active'; then \
+  ok "check: an IPv6 docker-proxy port the chain cannot see is a failure even with the IPv6 chain in place"; \
+else fail "check: IPv6 docker-proxy exposure with an IPv6 chain must fail (exit $rc)" "$out"; fi
+if ! printf '%s\n' "$out" | grep -q 'warn IPv6: port .* is allowed but Docker publishes nothing'; then \
+  ok "check: no 'publishes nothing' warning for ports docker-proxy serves over IPv6"; \
+else fail "check: wrong 'publishes nothing' warning for IPv6" "$out"; fi
+touch "$stubs/ufw-active"
+out=$(fw_run check 8089 8443 8446); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q 'ok   IPv6: docker-proxy listens on \[::\]:7777; ufw is active'; then ok "check: the same IPv6 port behind an active ufw passes"; \
+else fail "check: IPv6 docker-proxy behind ufw with an IPv6 chain must pass (exit $rc)" "$out"; fi
+
 # apply: IPv4 always, IPv6 only when Docker has its ip6tables chain.
 fx_reset
 fw_run apply 8089 8443 8446 > "$stubs/apply.out"; rc=$?
