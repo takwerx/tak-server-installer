@@ -462,6 +462,16 @@ sudo ./docker/tak-docker-firewall.sh persist 8089 8443 8446
 docker ps --format '{{.Names}}\t{{.Ports}}'          # want 8444, 9000, 9001 shown as 127.0.0.1:...
 sudo iptables -S TAK-DOCKER-FW                       # want RETURN for 8089, 8443, 8446, then DROP
 ```
+sudo ./docker/tak-docker-firewall.sh check 8089 8443 8446   # read-only report, exit 1 on any FAIL
+```
+
+`check` changes nothing. It reports, for IPv4 and for IPv6:
+
+- the rule set is the first rule in `DOCKER-USER` and lets through exactly the ports you list;
+- each published port is open or closed;
+- on a host where Docker has no IPv6 rules, whether a port that Docker publishes on `[::]` is covered by an active `ufw`.
+
+If Docker runs with IPv6 and `ip6tables` on, the same rule set is installed for IPv6. If Docker has no IPv6 `DOCKER-USER` chain, the script installs IPv4 rules only and says so.
 
 ### Installed with v1.0.1 or older? Turn on ATAK sign-in (port 8446) and fix certificates and health
 
