@@ -719,7 +719,7 @@ cat /var/log/takserver-cert-renewal.log
 
 
 Manual renewal (if needed):
-  sudo /opt/tak/renew-letsencrypt.sh
+  sudo /usr/local/sbin/takserver-renew-letsencrypt.sh
 
 Renewal process:
 1. Stops TAK Server
@@ -1816,7 +1816,7 @@ Certificate renewal failed:
 1. Check renewal log: /var/log/takserver-cert-renewal.log
 2. Verify DNS still pointing to server
 3. Check ports 80/443 still open
-4. Manual renewal: /opt/tak/renew-letsencrypt.sh
+4. Manual renewal: sudo /usr/local/sbin/takserver-renew-letsencrypt.sh
 5. Check Caddy status: systemctl status caddy
 
 TAK Server won't start after renewal:
@@ -1991,7 +1991,7 @@ Certificate expired:
 
 2. For Let's Encrypt:
    - Verify auto-renewal timer: systemctl status takserver-cert-renewal.timer
-   - Manual renewal: /opt/tak/renew-letsencrypt.sh
+   - Manual renewal: sudo /usr/local/sbin/takserver-renew-letsencrypt.sh
 
 3. For self-signed:
    - Generate new certificates

@@ -1673,7 +1673,7 @@ Action Required:
    cat /var/log/takserver-cert-renewal.log
 
 3. Manual renewal if needed:
-   sudo /opt/tak/renew-letsencrypt.sh
+   sudo /usr/local/sbin/takserver-renew-letsencrypt.sh
 
 If renewal fails, clients will be unable to connect after expiration.
 "
@@ -1880,15 +1880,42 @@ echo "=========================================="
 echo "Step 17: Configure Let's Encrypt Renewal Notifications"
 echo "=========================================="
 
-# Check if Let's Encrypt renewal script exists (from Caddy setup)
-if [ -f "/opt/tak/renew-letsencrypt.sh" ]; then
+# >>> renewal-job
+# Check if Let's Encrypt renewal script exists (from Caddy setup). It runs as root, so its place is /usr/local/sbin,
+# where only root can write. An install from an earlier version of the Caddy script has it in /opt/tak: this step
+# reads the domain from it, writes the new script in /usr/local/sbin, points the timer at it and removes the old one.
+RENEW_SCRIPT=""
+if [ -f /usr/local/sbin/takserver-renew-letsencrypt.sh ]; then
+    RENEW_SCRIPT=/usr/local/sbin/takserver-renew-letsencrypt.sh
+elif [ -f /opt/tak/renew-letsencrypt.sh ] && [ ! -L /opt/tak/renew-letsencrypt.sh ]; then
+    RENEW_SCRIPT=/opt/tak/renew-letsencrypt.sh
+fi
+
+# Get domain from existing script. The value goes into a script that root runs, so it must be a plain host name.
+TAK_DOMAIN=""
+if [ -n "$RENEW_SCRIPT" ]; then
+    TAK_DOMAIN=$(grep "TAK_DOMAIN=" "$RENEW_SCRIPT" | head -1 | cut -d'"' -f2)
+    case "$TAK_DOMAIN" in
+        ""|[.-]*|*[!A-Za-z0-9.-]*) TAK_DOMAIN="" ;;
+    esac
+fi
+
+if [ -n "$RENEW_SCRIPT" ] && [ -z "$TAK_DOMAIN" ]; then
+    echo "WARNING: The domain name in $RENEW_SCRIPT is missing or is not a host name."
+    echo "         The renewal job was NOT changed. Run the Caddy setup script again to make a new renewal job,"
+    echo "         then run this script again to add the notifications."
+elif [ -n "$RENEW_SCRIPT" ]; then
     echo "Let's Encrypt renewal script found - adding notifications..."
-    
-    # Get domain from existing script
-    TAK_DOMAIN=$(grep "TAK_DOMAIN=" /opt/tak/renew-letsencrypt.sh | head -1 | cut -d'"' -f2)
-    
-    # Replace entire renewal script with error-handling version
-    cat > /opt/tak/renew-letsencrypt.sh << 'EOFRENEWAL'
+
+    # Keep the script as it was, in a folder only root can read. One name per run.
+    install -d -m 700 /var/backups/takserver-cert-renewal
+    RENEW_BACKUP="/var/backups/takserver-cert-renewal/renew-letsencrypt.sh.backup.$(date +%Y%m%d-%H%M%S)"
+    cp -P "$RENEW_SCRIPT" "$RENEW_BACKUP"
+
+    # Replace entire renewal script with error-handling version (mode 700 before any text goes in)
+    mkdir -p /usr/local/sbin
+    install -m 700 /dev/null /usr/local/sbin/takserver-renew-letsencrypt.sh
+    cat > /usr/local/sbin/takserver-renew-letsencrypt.sh << 'EOFRENEWAL'
 #!/bin/bash
 # TAK Server Let's Encrypt Certificate Renewal via Caddy
 # This script runs monthly via systemd timer
@@ -1921,7 +1948,7 @@ Certificate file missing or expired after renewal attempt.
 Action Required:
 1. Check Caddy logs: journalctl -u caddy -n 50
 2. Verify DNS is correct: dig $TAK_DOMAIN
-3. Manual renewal: sudo /opt/tak/renew-letsencrypt.sh
+3. Manual renewal: sudo /usr/local/sbin/takserver-renew-letsencrypt.sh
 
 TAK Server will continue using old certificate.
 "
@@ -1950,23 +1977,27 @@ fi
 # rebuild_keystore CRT KEY NAME JKS: makes TAK Server's keystore from Caddy's certificate and swaps it in only when the
 # new one is good. The old keystore is never removed first and /tmp is not used, so a failed keytool, or a leftover file
 # from an earlier run, cannot leave TAK Server with no keystore or with a stale one (ops #1321).
-# Returns 0 with the new keystore in place, or 1 with the old one untouched. TAK_OWNER is for the tests.
+# The keystore is built and checked in a work folder that only root can read. The last step, the write into TAK Server's
+# folder, runs as the account that owns the keystore (with no terminal): that account makes a new file there and renames
+# it over the old one, in one step. This script itself writes nothing in that folder and changes no owner or mode there.
+# Returns 0 with the new keystore in place (mode 600), or 1 with the old one untouched. TAK_OWNER is for the tests.
 rebuild_keystore() {
-    local crt="$1" key="$2" name="$3" jks="$4" work new
+    local crt="$1" key="$2" name="$3" jks="$4" owner="${TAK_OWNER:-tak:tak}" work rc=1
     work=$(mktemp -d) || return 1
-    new="$(dirname "$jks")/.takserver-le.jks.new.$$"
     if openssl pkcs12 -export -in "$crt" -inkey "$key" -out "$work/le.p12" -name "$name" -password pass:atakatak \
         && keytool -importkeystore -srcstorepass atakatak -deststorepass atakatak -destkeystore "$work/le.jks" \
             -srckeystore "$work/le.p12" -srcstoretype pkcs12 -noprompt \
         && keytool -list -keystore "$work/le.jks" -storepass atakatak > /dev/null 2>&1 \
-        && cp "$work/le.jks" "$new" \
-        && chown "${TAK_OWNER:-tak:tak}" "$new" && chmod 600 "$new" \
-        && mv -f "$new" "$jks"; then
-        rm -rf "$work"
-        return 0
+        && setsid -w runuser -u "${owner%%:*}" -- sh -c '
+            umask 077
+            new=$(mktemp "${1%/*}/.takserver-le.jks.XXXXXXXX") || exit 1
+            if cat > "$new" && mv -fT "$new" "$1"; then exit 0; fi
+            rm -f "$new"
+            exit 1' sh "$jks" < "$work/le.jks"; then
+        rc=0
     fi
-    rm -rf "$work"; rm -f "$new"
-    return 1
+    rm -rf "$work"
+    return "$rc"
 }
 # <<< keystore-swap
 
@@ -1983,7 +2014,7 @@ The old keystore was left in place and TAK Server was started with it.
 
 Action Required:
 1. Check that Java works: keytool -help
-2. Manual renewal: sudo /opt/tak/renew-letsencrypt.sh
+2. Manual renewal: sudo /usr/local/sbin/takserver-renew-letsencrypt.sh
 "
     for email in ALERT_EMAILS_PLACEHOLDER; do
         echo -e "$FAIL_MSG" | mail -s "TAK Certificate Renewal FAILED" "$email"
@@ -2018,18 +2049,29 @@ echo "$(date): Certificate renewed successfully" >> "$LOG_FILE"
 EOFRENEWAL
     
     # Replace placeholders
-    sed -i "s/DOMAIN_PLACEHOLDER/$TAK_DOMAIN/g" /opt/tak/renew-letsencrypt.sh
-    sed -i "s/ALERT_EMAILS_PLACEHOLDER/${ALERT_EMAILS[*]}/g" /opt/tak/renew-letsencrypt.sh
-    sed -i "s/ALERT_SMS_PLACEHOLDER/${ALERT_SMS_LIST[*]}/g" /opt/tak/renew-letsencrypt.sh
-    
-    chmod +x /opt/tak/renew-letsencrypt.sh
-    
+    sed -i "s/DOMAIN_PLACEHOLDER/$TAK_DOMAIN/g" /usr/local/sbin/takserver-renew-letsencrypt.sh
+    sed -i "s/ALERT_EMAILS_PLACEHOLDER/${ALERT_EMAILS[*]}/g" /usr/local/sbin/takserver-renew-letsencrypt.sh
+    sed -i "s/ALERT_SMS_PLACEHOLDER/${ALERT_SMS_LIST[*]}/g" /usr/local/sbin/takserver-renew-letsencrypt.sh
+
+    # Point the timer's unit at the script in /usr/local/sbin, then remove the copy in TAK Server's folder
+    if [ -f /etc/systemd/system/takserver-cert-renewal.service ] \
+        && grep -q '^ExecStart=.*/opt/tak/renew-letsencrypt\.sh' /etc/systemd/system/takserver-cert-renewal.service; then
+        sed -i 's|^ExecStart=.*/opt/tak/renew-letsencrypt\.sh.*$|ExecStart=/usr/local/sbin/takserver-renew-letsencrypt.sh|' \
+            /etc/systemd/system/takserver-cert-renewal.service
+        systemctl daemon-reload
+    fi
+    if [ -e /opt/tak/renew-letsencrypt.sh ] || [ -L /opt/tak/renew-letsencrypt.sh ]; then
+        rm -f /opt/tak/renew-letsencrypt.sh || echo "WARNING: Could not remove the old /opt/tak/renew-letsencrypt.sh. Remove it by hand."
+    fi
+
     echo "✓ Let's Encrypt renewal configured:"
     echo "  - Success: Email only (no SMS)"
     echo "  - Failure: Email + SMS alerts"
+    echo "  - Renewal script: /usr/local/sbin/takserver-renew-letsencrypt.sh (the one before this run: $RENEW_BACKUP)"
 else
     echo "ℹ  Let's Encrypt not configured - skipping renewal notifications"
 fi
+# <<< renewal-job
 
 echo ""
 echo "=========================================="
