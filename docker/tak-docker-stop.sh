@@ -12,8 +12,9 @@
 #   --container NAME   the TAK Server container (only needed when there is more than one)
 #
 # Start the install again with:   docker start takserver-db-<VERSION> takserver-<VERSION>   (the installer prints this line too)
-# A reboot stops the containers the same way (they have no restart policy): run docker start afterwards. To avoid the crash
-# recovery before a planned reboot, run this script first.
+# A reboot stops the containers the same way (Docker kills the database after its timeout). To avoid the crash recovery before a
+# planned reboot, run this script first. Containers from v1.0.7 and later have the restart policy unless-stopped: they start by
+# themselves after a reboot, but not after you stopped them with this script (a stop on purpose stays down until docker start).
 #==========================================================================
 
 RED='\033[0;31m'

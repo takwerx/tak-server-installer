@@ -216,6 +216,16 @@ jobs:
           persist-credentials: false
       - run: bash .github/ci/test_docker_stop.sh
 
+  # Every container the Docker install starts has a restart policy, so TAK Server comes back after a reboot (ops #2549).
+  docker-restart-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: bash .github/ci/test_docker_restart_policy.sh
+
   # The Docker install warns, and keeps going, on a machine with under 8 GB of RAM (ops #752).
   docker-ram-warning:
     runs-on: ubuntu-24.04
@@ -334,7 +344,7 @@ jobs:
   # One stable name to require in branch protection. A failed or cancelled job fails it.
   checks-ok:
     if: always()
-    needs: [static, release-hygiene, docker-ports, docker-enrollment, docker-unattended, docker-install-gate, docker-engine, docker-enable-enrollment, docker-server-names, db-pgdg-repo, pgdg-key, caddy-key, script-modes, hardening-file-modes, docker-non-root, docker-update-db, ca-key-modes, docker-ram-warning, docker-zip-path, docker-stop, docker-wal, tak-left-stopped, renewal-job-files, renewal-job-no-mail, docker-set-aside, docker-app-dockerfile, workflow-pins, push-checks, install-rerun]
+    needs: [static, release-hygiene, docker-ports, docker-enrollment, docker-unattended, docker-install-gate, docker-engine, docker-enable-enrollment, docker-server-names, db-pgdg-repo, pgdg-key, caddy-key, script-modes, hardening-file-modes, docker-non-root, docker-update-db, ca-key-modes, docker-ram-warning, docker-zip-path, docker-stop, docker-restart-policy, docker-wal, tak-left-stopped, renewal-job-files, renewal-job-no-mail, docker-set-aside, docker-app-dockerfile, workflow-pins, push-checks, install-rerun]
     runs-on: ubuntu-24.04
     steps:
       - env:
