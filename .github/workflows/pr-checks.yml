@@ -266,6 +266,16 @@ jobs:
           persist-credentials: false
       - run: bash .github/ci/test_renewal_job_files.sh
 
+  # The renewal job the patch writes sends its alert only when the box has the mail command, and ends with status 0 on a good run without it (ops #2523).
+  renewal-job-no-mail:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: bash .github/ci/test_renewal_job_no_mail.sh
+
   # The Docker install sets an old tak/ folder (and tak-db-data) aside before it unzips, so a re-run starts clean and nothing is deleted (ops #1321).
   docker-set-aside:
     runs-on: ubuntu-24.04
@@ -324,7 +334,7 @@ jobs:
   # One stable name to require in branch protection. A failed or cancelled job fails it.
   checks-ok:
     if: always()
-    needs: [static, release-hygiene, docker-ports, docker-enrollment, docker-unattended, docker-install-gate, docker-engine, docker-enable-enrollment, docker-server-names, db-pgdg-repo, pgdg-key, caddy-key, script-modes, hardening-file-modes, docker-non-root, docker-update-db, ca-key-modes, docker-ram-warning, docker-zip-path, docker-stop, docker-wal, tak-left-stopped, renewal-job-files, docker-set-aside, docker-app-dockerfile, workflow-pins, push-checks, install-rerun]
+    needs: [static, release-hygiene, docker-ports, docker-enrollment, docker-unattended, docker-install-gate, docker-engine, docker-enable-enrollment, docker-server-names, db-pgdg-repo, pgdg-key, caddy-key, script-modes, hardening-file-modes, docker-non-root, docker-update-db, ca-key-modes, docker-ram-warning, docker-zip-path, docker-stop, docker-wal, tak-left-stopped, renewal-job-files, renewal-job-no-mail, docker-set-aside, docker-app-dockerfile, workflow-pins, push-checks, install-rerun]
     runs-on: ubuntu-24.04
     steps:
       - env:
