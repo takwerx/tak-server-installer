@@ -101,10 +101,15 @@ case "$1" in
 esac
 exit 0
 FAKE
-# fake curl: 8446 answers the code in $FAKE_CODE; asked with a user (-u) it answers $FAKE_CODE_USER
+# fake curl: 8446 answers the code in $FAKE_CODE; asked with a user it answers $FAKE_CODE_USER. The user comes either as -u USER:PASS
+# (the password is then in the command line) or on stdin as a config line `user = "USER:PASS"` (curl -K -). Every call is recorded:
+# $work/curl.argv gets the arguments, $work/curl.stdin gets what came in on stdin (ops #2487).
 cat > "$work/bin/curl" <<'FAKE'
 #!/usr/bin/env bash
-case " $* " in *" -u "*) printf '%s' "${FAKE_CODE_USER:-200}" ;; *) printf '%s' "${FAKE_CODE:-401}" ;; esac
+echo "$*" >> "${CURL_REC:-/dev/null}.argv"
+user=""; case " $* " in *" -u "*) user=1 ;; esac
+case " $* " in *" -K - "*) cfg=$(cat); echo "$cfg" >> "${CURL_REC:-/dev/null}.stdin"; case "$cfg" in user\ =*) user=1 ;; esac ;; esac
+if [ -n "$user" ]; then printf '%s' "${FAKE_CODE_USER:-200}"; else printf '%s' "${FAKE_CODE:-401}"; fi
 FAKE
 chmod +x "$work/bin/docker" "$work/bin/curl"
 
@@ -174,6 +179,12 @@ if [ "$rc" -ne 0 ] && cmp -s "$work/t3c/original.xml" "$work/t3c/tak/CoreConfig.
 new_box t4; export FAKE_CODE_USER=200 TAK_VERIFY_PASSWORD=pw
 run --yes --verify-user bob; rc=$?
 if [ "$rc" -eq 0 ] && grep -q 'answers HTTP 200 for bob' "$work/out.txt"; then ok "--verify-user: HTTP 200 for the user is the pass, and the output says so"; else fail "--verify-user with a 200 did not pass (exit $rc)" "$(tail -n 4 "$work/out.txt")"; fi
+# ops #2487: the password must not be in curl's command line (every user can read it in `ps`); it goes in on stdin, with " and \ escaped
+new_box t4b; export FAKE_CODE_USER=200 TAK_VERIFY_PASSWORD='p"w\x 1' CURL_REC="$work/t4b/curl"
+run --yes --verify-user bob; rc=$?
+unset CURL_REC
+if [ "$rc" -eq 0 ] && [ -s "$work/t4b/curl.argv" ] && ! grep -qE -- 'p"?w|bob:| -u ' "$work/t4b/curl.argv"; then ok "--verify-user: the user name and password are not in curl's command line"; else fail "the password (or the user) is in curl's command line, or the check did not run (exit $rc)" "$(cat "$work/t4b/curl.argv" 2>&1)"; fi
+if grep -qxF 'user = "bob:p\"w\\x 1"' "$work/t4b/curl.stdin" 2>/dev/null; then ok "--verify-user: the login goes to curl on stdin (curl -K -), quotes and backslashes escaped"; else fail "the login did not reach curl on stdin in the expected form" "$(cat "$work/t4b/curl.stdin" 2>&1)"; fi
 # without a user the script must not claim sign-in works
 new_box t5
 run --yes

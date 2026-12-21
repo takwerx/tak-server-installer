@@ -18,3 +18,20 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+  # The CI tools (shellcheck-py, PyYAML) are pinned by hash in requirements-ci.lock (ops #2487).
+  # A bump PR only changes requirements-ci.in; recompile the lock with
+  # `uv pip compile --generate-hashes` before merging.
+  - package-ecosystem: "pip"
+    directory: "/.github/ci"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      timezone: "America/Los_Angeles"
+    open-pull-requests-limit: 3
+    target-branch: dev
+    groups:
+      ci-tools:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
