@@ -1052,6 +1052,10 @@ if [ -f "$FW_SCRIPT" ] && command -v iptables &>/dev/null; then
     if sudo bash "$FW_SCRIPT" persist "${OPEN_PORTS[@]}"; then
         FW_OK=true
         log "Firewall rules for published ports installed (open: ${OPEN_PORTS[*]})"
+        # Read-only report: the chain is first in DOCKER-USER for IPv4 (and IPv6 where Docker has that chain). A FAIL is a warning, not a stop.
+        if ! sudo bash "$FW_SCRIPT" check "${OPEN_PORTS[@]}"; then
+            warn "The firewall check found a problem (see above). Re-run it later: sudo bash ${FW_SCRIPT} check ${OPEN_PORTS[*]}"
+        fi
     fi
 fi
 if [ "$FW_OK" != true ]; then
@@ -1265,7 +1269,8 @@ else
     echo "    To use federation, set FEDERATION_PORTS=true at the top of this script and run it again."
 fi
 if [ "$FW_OK" = true ]; then
-    echo "  Docker bypasses ufw, so a rule set (tak-docker-firewall.service) drops new connections to any other published port."
+    echo "  Docker bypasses ufw, so a rule set (tak-docker-firewall.service) drops new connections to any other published port (IPv4, and IPv6 where Docker has its own rules)."
+    echo "    Check it any time: sudo bash ${FW_SCRIPT} check ${OPEN_PORTS[*]}"
 else
     echo -e "  ${YEL}The Docker firewall rules were NOT installed (see the warning above).${NC}"
 fi
