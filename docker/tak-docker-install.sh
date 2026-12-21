@@ -21,13 +21,35 @@ set -e
 # and a relative $0 no longer points at the script once it has changed into the install folder.
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 
+# BEGIN old_hardened_zip
+# The 5.7 hardened bundle (takserver-docker-hardened-5.7-*) builds its database image FROM registry1.dso.mil (Iron Bank).
+# Iron Bank now refuses an anonymous pull, so that build stops at its first step. 5.8 and later hardened bundles use
+# public base images and build fine, and so does the standard 5.7 bundle. (ops #2435)
+# old_hardened_zip NAME: succeeds (0) when NAME is a 5.7 hardened ZIP.
+old_hardened_zip() {
+    case "$1" in
+        takserver-docker-hardened-5.7[-.]*) return 0 ;;
+    esac
+    return 1
+}
+# Print why a 5.7 hardened ZIP is refused, on stderr.
+old_hardened_zip_msg() {
+    echo "$1 is the 5.7 hardened bundle. Its database image comes from Iron Bank (registry1.dso.mil), which no longer lets this installer pull it, so the install would stop at the first build." >&2
+    echo "  Use the standard 5.7 ZIP (takserver-docker-5.7-RELEASE-NN.zip) or the 5.8 or later hardened ZIP (takserver-docker-hardened-5.8-RELEASE-NN.zip) from https://tak.gov." >&2
+}
+# END old_hardened_zip
+
 # BEGIN zip_arg
-# Print the full path of the ZIP the user named (first argument). Print nothing when none was named. Return 1 with a message on stderr when the file is missing or is not a takserver-docker ZIP.
+# Print the full path of the ZIP the user named (first argument). Print nothing when none was named. Return 1 with a message on stderr when the file is missing, is not a takserver-docker ZIP, or is the 5.7 hardened ZIP.
 zip_arg() {
     local z="${1:-}"
     [ -n "$z" ] || return 0
     if [ ! -f "$z" ]; then
         echo "ZIP not found: $z" >&2
+        return 1
+    fi
+    if old_hardened_zip "$(basename "$z")"; then
+        old_hardened_zip_msg "$(basename "$z")"
         return 1
     fi
     case "$(basename "$z")" in
@@ -436,6 +458,32 @@ else
     while IFS= read -r f; do
         ZIPS+=("$f")
     done < <(ls "${INSTALL_DIR}"/takserver-docker-*.zip 2>/dev/null)
+fi
+
+# A 5.7 hardened ZIP found in the folder is left out (it cannot build). If it was the only one, say why and stop.
+# TAK_DOCKER_ZIP cannot bring it back: it only picks from the ZIPs that are left.
+# BEGIN drop_old_hardened
+drop_old_hardened() {  # ZIP paths -> prints the ones that can build; prints a notice on stderr for each one left out
+    local f
+    for f in "$@"; do
+        if old_hardened_zip "$(basename "$f")"; then
+            old_hardened_zip_msg "$(basename "$f")"
+        else
+            echo "$f"
+        fi
+    done
+}
+# END drop_old_hardened
+if [ ${#ZIPS[@]} -gt 0 ]; then
+    ALL_ZIPS=("${ZIPS[@]}")
+    ZIPS=()
+    while IFS= read -r f; do
+        if [ -n "$f" ]; then ZIPS+=("$f"); fi
+    done < <(drop_old_hardened "${ALL_ZIPS[@]}")
+    if [ ${#ZIPS[@]} -eq 0 ]; then
+        err "Every TAK Server ZIP in ${INSTALL_DIR} is a 5.7 hardened ZIP, which cannot be installed."
+        exit 1
+    fi
 fi
 
 if [ ${#ZIPS[@]} -eq 0 ]; then

@@ -319,7 +319,7 @@ What the guide expects at a high level (matches `docker/tak-docker-install.sh`):
 
 For the newest PDF, always check [TAK.gov](https://tak.gov) in case the bundled copy is behind your deployment.
 
-**DB image base (5.6 / 5.7 standard bundles):** their `docker/Dockerfile.takserver-db` starts `FROM postgres:15.1`, which is Debian bullseye. The PostgreSQL apt repo for bullseye has been retired, so that build now fails at the `apt-get` step. `tak-docker-install.sh` builds from a patched copy (`Dockerfile.takserver-db.patched`) based on `postgres:15-bookworm` (same PostgreSQL 15) and logs the swap; the bundle's own file is not changed. Hardened bundles are not touched. Set `DB_BASE_IMAGE=""` in the script to build the bundle as-is. Building by hand, make the same one-line change first:
+**DB image base (5.6 / 5.7 standard bundles):** their `docker/Dockerfile.takserver-db` starts `FROM postgres:15.1`, which is Debian bullseye. The PostgreSQL apt repo for bullseye has been retired, so that build now fails at the `apt-get` step. `tak-docker-install.sh` builds from a patched copy (`Dockerfile.takserver-db.patched`) based on `postgres:15-bookworm` (same PostgreSQL 15) and logs the swap; the bundle's own file is not changed. Hardened bundles are not touched. The one exception is the 5.7 hardened ZIP (`takserver-docker-hardened-5.7-*`): its database image comes from Iron Bank (registry1.dso.mil), which refuses an anonymous pull, so the script refuses that ZIP and says to use the standard 5.7 ZIP or a 5.8 or later hardened ZIP. Set `DB_BASE_IMAGE=""` in the script to build the bundle as-is. Building by hand, make the same one-line change first:
 
 ```bash
 sed -i 's#^FROM postgres:15.1#FROM postgres:15-bookworm#' docker/Dockerfile.takserver-db
