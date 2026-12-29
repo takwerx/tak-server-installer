@@ -16,7 +16,10 @@
 #      CoreConfig.xml back and restarts again (with --verify-user, an HTTP 401 is not a reason to undo: it means the user name or
 #      password is wrong, so the change stays and the script says to check them)
 #
-# It also brings an old install in line with the current installer in four more ways (they run even when enrollment is already on, and are safe to repeat):
+# It also brings an old install in line with the current installer in five more ways (they run even when enrollment is already on, and are safe to repeat):
+#   - PostgreSQL can stay down after a reboot, because a stale lock file stays in the database container. One line is added to
+#     tak/db-utils/configureInDocker.sh, which clears it at every container start. If PostgreSQL is down now, the database and
+#     TAK Server are restarted.
 #   - certs/files gets group 0 and group write, so "./makeCert.sh client NAME" run as the container's own user works (it fails on installs
 #     made before v1.0.2). The owner stays; keys keep their owner-only mode.
 #   - the 5.8 hardened health check lists a file the image does not ship, so docker ps shows both containers "(unhealthy)" while TAK
@@ -73,6 +76,68 @@ as_root() {
     fi
 }
 # END as_root
+# Copies (stale_db_lock is copied from tak-docker-install.sh, stuck_db is in tak-docker-update-db.sh too; the CI check
+# .github/ci/test_docker_stale_lock.sh fails if the copies differ)
+# BEGIN stale_db_lock
+# A reboot or "docker restart" does not stop PostgreSQL first, so its socket lock file stays in the database container. At the next
+# start PostgreSQL gets the same small process numbers again, takes the file for a second server and does not start (ops #2964).
+# Every database container runs db-utils/configureInDocker.sh from the folder mounted at /opt/tak, old containers too, so the clean-up
+# goes into that file. The line acts only as process 1, which means a new container start: no PostgreSQL can be running there yet.
+# The same block is in docker/tak-docker-update-db.sh and docker/tak-docker-enable-enrollment.sh (the CI check
+# .github/ci/test_docker_stale_lock.sh fails if the copies differ). Argument: the folder mounted at /opt/tak. Safe to run again.
+guard_stale_db_lock() {
+    local script="$1/db-utils/configureInDocker.sh" tmp="" line run=""
+    # shellcheck disable=SC2016  # the line is written into the script as it is
+    line='[ "$$" != 1 ] || rm -f /run/postgresql/.s.PGSQL.*.lock /tmp/.s.PGSQL.*.lock  # stale-db-lock (ops #2964)'
+    if [ ! -f "$script" ]; then
+        warn "No $script: the guard against a stale PostgreSQL lock file was not added."
+        return 0
+    fi
+    grep -qF 'stale-db-lock' "$script" 2>/dev/null && return 0
+    # Written into the same file, so its owner, group and mode stay. sudo only when this user cannot write it.
+    [ -w "$script" ] || run=as_root
+    if tmp=$(mktemp -d) && $run cat "$script" > "$tmp/old" \
+        && awk -v line="$line" 'NR == 1 && !/^#!/ { print line } { print } NR == 1 && /^#!/ { print line }' "$tmp/old" > "$tmp/new" \
+        && grep -qF 'stale-db-lock' "$tmp/new" && bash -n "$tmp/new"; then
+        if $run tee "$script" < "$tmp/new" > /dev/null; then
+            rm -rf "$tmp"
+            log "Added the stale lock guard to $script (PostgreSQL starts again after a reboot)."
+            return 0
+        fi
+        $run tee "$script" < "$tmp/old" > /dev/null
+    fi
+    rm -rf "$tmp"
+    err "Could not add the stale lock guard to $script, so PostgreSQL may not start after a reboot. Run this script again with sudo."
+    return 1
+}
+# END stale_db_lock
+# BEGIN stuck_db
+# A database container can be "Up" while PostgreSQL inside it is not (ops #2964): restart it, then TAK Server, which could not
+# connect. Run after guard_stale_db_lock, or the restart finds the same lock file. Arguments: DB_CONTAINER TAK_CONTAINER.
+restart_stuck_db() {
+    local db="$1" tak="$2" rc waited=0 step="${STUCK_DB_POLL_SECONDS:-5}"
+    [ "$($DOCKER inspect -f '{{.State.Running}}' "$db" 2>/dev/null)" = "true" ] || return 0
+    # pg_isready: 0 = answers, 1 = starting or recovering, 2 = no answer. Only "no answer" for a minute counts as stuck.
+    while :; do
+        rc=0; $DOCKER exec -u postgres "$db" pg_isready -q -h localhost > /dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 2 ] || return 0
+        [ "$waited" -lt 12 ] || break
+        sleep "$step"; waited=$((waited + 1))
+    done
+    warn "PostgreSQL does not run in $db. Restarting it, then TAK Server."
+    $DOCKER restart "$db" > /dev/null || { err "Could not restart $db. Look at: docker logs $db"; return 1; }
+    waited=0
+    while ! $DOCKER exec -u postgres "$db" pg_isready -q -h localhost > /dev/null 2>&1; do
+        [ "$waited" -lt 36 ] || { err "PostgreSQL still does not answer in $db. Look at: docker logs $db and the PostgreSQL log in the database folder."; return 1; }
+        sleep "$step"; waited=$((waited + 1))
+    done
+    log "PostgreSQL answers again."
+    if [ "$($DOCKER inspect -f '{{.State.Running}}' "$tak" 2>/dev/null)" = "true" ]; then
+        $DOCKER restart "$tak" > /dev/null || warn "Could not restart $tak. Do it by hand: docker restart $tak"
+    fi
+    return 0
+}
+# END stuck_db
 # BEGIN server_names
 # The names in the TAK Server certificate (ops #789). ATAK checks the address a user types against the names in the server certificate on
 # 8446 and refuses the sign-in when it is not there ("The TAK Server's identity could not be verified"). makeCert.sh puts one name in:
@@ -313,7 +378,7 @@ main() {
             --container) CONTAINER="${2:-}"; shift ;;
             --verify-user) TAK_VERIFY_USER="${2:-}"; shift ;;
             --server-name) SERVER_NAMES="${2:-}"; shift ;;
-            -h|--help) sed -n 2,40p "$0"; return 0 ;;
+            -h|--help) sed -n 2,43p "$0"; return 0 ;;
             *) err "Unknown option: $1 (see --help)"; return 2 ;;
         esac
         shift
@@ -357,12 +422,16 @@ main() {
     log "TAK Server container: $CONTAINER"
     log "tak folder: $TAK_DIR"
     local CFG="$TAK_DIR/CoreConfig.xml" FILES="$TAK_DIR/certs/files"
+    local DB_CONTAINER="${CONTAINER/#takserver-/takserver-db-}" pruned=false
+
+    # --- PostgreSQL must start again after a reboot, and run now (ops #2964)
+    guard_stale_db_lock "$TAK_DIR" || return 1
+    restart_stuck_db "$DB_CONTAINER" "$CONTAINER" || return 1
 
     # --- what v1.0.2 also fixes for installs made before it (these run whether or not enrollment is already on; both are safe to repeat)
     # a. the container's own user must be able to write in certs/files (makeCert.sh)
     fix_cert_folder "$CONTAINER" || true
     # b. the hardened 5.8 health check lists a file the image does not ship, so both containers stay "unhealthy" while TAK Server works
-    local DB_CONTAINER="${CONTAINER/#takserver-/takserver-db-}" pruned=false
     for pair in "$CONTAINER:takserver" "$DB_CONTAINER:takserver-db"; do
         if [ "$($DOCKER inspect -f '{{.State.Running}}' "${pair%%:*}" 2>/dev/null)" = "true" ] && [ -f "$TAK_DIR/health/${pair##*:}/critical_file_list.txt" ]; then
             prune_health_list "${pair%%:*}" "${pair##*:}" "$TAK_DIR" && pruned=true

@@ -90,6 +90,39 @@ as_root() {
     fi
 }
 # END as_root
+# BEGIN stale_db_lock
+# A reboot or "docker restart" does not stop PostgreSQL first, so its socket lock file stays in the database container. At the next
+# start PostgreSQL gets the same small process numbers again, takes the file for a second server and does not start (ops #2964).
+# Every database container runs db-utils/configureInDocker.sh from the folder mounted at /opt/tak, old containers too, so the clean-up
+# goes into that file. The line acts only as process 1, which means a new container start: no PostgreSQL can be running there yet.
+# The same block is in docker/tak-docker-update-db.sh and docker/tak-docker-enable-enrollment.sh (the CI check
+# .github/ci/test_docker_stale_lock.sh fails if the copies differ). Argument: the folder mounted at /opt/tak. Safe to run again.
+guard_stale_db_lock() {
+    local script="$1/db-utils/configureInDocker.sh" tmp="" line run=""
+    # shellcheck disable=SC2016  # the line is written into the script as it is
+    line='[ "$$" != 1 ] || rm -f /run/postgresql/.s.PGSQL.*.lock /tmp/.s.PGSQL.*.lock  # stale-db-lock (ops #2964)'
+    if [ ! -f "$script" ]; then
+        warn "No $script: the guard against a stale PostgreSQL lock file was not added."
+        return 0
+    fi
+    grep -qF 'stale-db-lock' "$script" 2>/dev/null && return 0
+    # Written into the same file, so its owner, group and mode stay. sudo only when this user cannot write it.
+    [ -w "$script" ] || run=as_root
+    if tmp=$(mktemp -d) && $run cat "$script" > "$tmp/old" \
+        && awk -v line="$line" 'NR == 1 && !/^#!/ { print line } { print } NR == 1 && /^#!/ { print line }' "$tmp/old" > "$tmp/new" \
+        && grep -qF 'stale-db-lock' "$tmp/new" && bash -n "$tmp/new"; then
+        if $run tee "$script" < "$tmp/new" > /dev/null; then
+            rm -rf "$tmp"
+            log "Added the stale lock guard to $script (PostgreSQL starts again after a reboot)."
+            return 0
+        fi
+        $run tee "$script" < "$tmp/old" > /dev/null
+    fi
+    rm -rf "$tmp"
+    err "Could not add the stale lock guard to $script, so PostgreSQL may not start after a reboot. Run this script again with sudo."
+    return 1
+}
+# END stale_db_lock
 
 # BEGIN unattended
 # Runs without a person at the keyboard (cloud-init, Ansible, CI; ops #794). Three things used to need a terminal: the interface question,
@@ -689,6 +722,8 @@ if [ -d "tak" ]; then
         as_root chgrp -R 0 tak
     fi
 fi
+# Before the database container starts for the first time.
+guard_stale_db_lock "tak" || exit 1
 
 # Get version string from version.txt
 if [ -f "tak/version.txt" ]; then
