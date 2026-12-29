@@ -81,6 +81,16 @@ case "$*" in
 esac
 exit 0
 EOF
+# The scripts hand the last write of the keystore to the account that owns it: `setsid -w runuser -u OWNER -- CMD`.
+# The tests do not run as root, so this runuser runs CMD as the current user. (test_renewal_job_files.sh runs the real one.)
+cat > "$bin/runuser" <<'EOF'
+#!/bin/sh
+[ "$1" = "-u" ] || exit 64
+shift 2
+[ "$1" = "--" ] && shift
+exec "$@"
+EOF
+command -v setsid > /dev/null 2>&1 || printf '#!/bin/sh\n[ "$1" = "-w" ] && shift\nexec "$@"\n' > "$bin/setsid"
 chmod +x "$bin"/*
 
 # A scratch root R that stands in for / (only the folders the scripts touch)
@@ -96,6 +106,7 @@ sandbox() {  # SRC DEST
         -e "s|/etc/caddy|$R/etc/caddy|g" -e "s|/opt/tak|$R/opt/tak|g" -e "s|/var/lib/caddy|$R/var/lib/caddy|g" \
         -e "s|/etc/systemd/system|$R/etc/systemd/system|g" -e "s|/var/log/takserver|$R/var/log/takserver|g" \
         -e "s|/usr/share/keyrings|$R/keyrings|g" -e "s|/etc/apt/sources.list.d|$R/sources|g" \
+        -e "s|/usr/local/sbin|$R/usr/local/sbin|g" -e "s|/var/backups|$R/var/backups|g" \
         -e "s|/etc/ssh|$R/etc/ssh|g" "$1" > "$2"
 }
 CERT_REL="var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/tak.example.com"
@@ -106,6 +117,45 @@ run_caddy() {  # runs the Caddy script as a user would: domain, confirm, no extr
     sandbox "$REPO/$CADDY" "$R/caddy.sh"
     printf 'tak.example.com\ntak.example.com\n\n\n' | PATH="$bin:$PATH" bash "$R/caddy.sh" > "$R/out.txt" 2>&1
     rc=$?
+}
+NEW_REL=usr/local/sbin/takserver-renew-letsencrypt.sh   # where the renewal script is now
+OLD_REL=opt/tak/renew-letsencrypt.sh                    # where an install from before ops #2486 has it
+UNIT_REL=etc/systemd/system/takserver-cert-renewal.service
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+old_layout() {  # [DOMAIN-LINE] [EMAIL-LINE]: an install from before: the script in TAK Server's folder and a unit that runs it
+    printf '#!/bin/bash\n%s\n%s\n' "${1-TAK_DOMAIN=\"tak.example.com\"}" "${2-for email in ops@example.com; do :; done}" > "$R/$OLD_REL"
+    printf '[Unit]\nDescription=x\n\n[Service]\nType=oneshot\nExecStart=%s\n' "$R/$OLD_REL" > "$R/$UNIT_REL"
+}
+moved() {  # the new layout: script in /usr/local/sbin for root only, the unit runs it, nothing left in TAK Server's folder
+    [ -f "$R/$NEW_REL" ] && [ "$(mode_of "$R/$NEW_REL")" = "700" ] && grep -qx "ExecStart=$R/$NEW_REL" "$R/$UNIT_REL" \
+        && [ ! -e "$R/$OLD_REL" ] && [ ! -L "$R/$OLD_REL" ]
+}
+not_changed() {  # the old layout is as old_layout left it: no new script, no copy, the unit as it was
+    [ -f "$R/$OLD_REL" ] && [ ! -e "$R/$NEW_REL" ] && [ ! -e "$R/var/backups" ] && grep -qx "ExecStart=$R/$OLD_REL" "$R/$UNIT_REL" \
+        && ! grep -q '^daemon-reload$' "$FAKE_LOG"
+}
+# Three more states an install from before can be in. RUN is a function that runs the script on $R and sets rc.
+state_cases() {  # NAME RUN
+    local name="$1" run="$2" copy
+    # an earlier run stopped half way: the new script is there, the old one too, the unit still runs the old one
+    new_root; make_cert; old_layout
+    mkdir -p "$R/usr/local/sbin"
+    printf '#!/bin/bash\nTAK_DOMAIN="tak.example.com"\nfor email in ops@example.com; do :; done\n' > "$R/$NEW_REL"; chmod 755 "$R/$NEW_REL"
+    "$run"
+    if [ "$rc" -eq 0 ] && moved; then ok "$name: both scripts there (an earlier run stopped half way): this run finishes the move"
+    else fail "$name: both scripts there (rc $rc, new script mode $(mode_of "$R/$NEW_REL"), $(grep ExecStart "$R/$UNIT_REL"), old script: $([ -e "$R/$OLD_REL" ] && echo there || echo gone))"; fi
+    # no unit file (the operator runs the script from cron or by hand)
+    new_root; make_cert; old_layout; rm -f "$R/$UNIT_REL"
+    "$run"
+    if [ "$rc" -eq 0 ] && [ -f "$R/$NEW_REL" ] && [ "$(mode_of "$R/$NEW_REL")" = "700" ] && [ ! -e "$R/$OLD_REL" ] && [ ! -e "$R/$UNIT_REL" ] \
+        && ! grep -q '^daemon-reload$' "$FAKE_LOG"; then ok "$name: no unit file: the script still moves, no unit file is made"
+    else fail "$name: no unit file (rc $rc, new script mode $(mode_of "$R/$NEW_REL" 2>/dev/null || echo none), old script: $([ -e "$R/$OLD_REL" ] && echo there || echo gone), unit: $([ -e "$R/$UNIT_REL" ] && echo made || echo none))"; fi
+    # a copy that the patch of before left in TAK Server's folder
+    new_root; make_cert; old_layout
+    copy="$R/$OLD_REL.backup.20260101"; echo 'copy of before' > "$copy"
+    "$run"
+    if [ "$rc" -eq 0 ] && moved && [ "$(cat "$copy" 2>/dev/null)" = 'copy of before' ]; then ok "$name: a copy from an earlier patch run in TAK Server's folder: the move is done, the copy is not touched"
+    else fail "$name: a copy from an earlier patch run (rc $rc, copy: $(cat "$copy" 2>/dev/null || echo GONE))"; fi
 }
 last_line() { grep -n "$1" "$FAKE_LOG" | tail -n 1 | cut -d: -f1; }
 tak_running_at_end() {  # a "start takserver" after the last "stop takserver"
@@ -171,16 +221,18 @@ if [ "$rc" -eq 0 ] && grep -q NEWJKS "$R/opt/tak/certs/files/takserver-le.jks" &
    && [ -n "$bk" ] && grep -q cert_https "$bk" && tak_running_at_end && grep -q "TAK Server configured to use Let's Encrypt" "$R/out.txt"; then
     ok "caddy script: good run: keystore in place, CoreConfig edited, the file before saved, TAK Server started"
 else fail "caddy script: good run (rc $rc)" "$(tail -n 5 "$R/out.txt")"; fi
+if moved; then ok "caddy script: the renewal script is in /usr/local/sbin (mode 700) and the timer's unit runs it"; \
+else fail "caddy script: renewal script or unit not in the new place (mode $(mode_of "$R/$NEW_REL" 2>/dev/null), $(grep ExecStart "$R/$UNIT_REL" 2>/dev/null))"; fi
 # the generated renewal script, with a failing keytool: the keystore stays, TAK is not restarted
-if [ -x "$R/opt/tak/renew-letsencrypt.sh" ]; then
+if [ -x "$R/$NEW_REL" ]; then
     : > "$FAKE_LOG"; echo OLDJKS > "$R/opt/tak/certs/files/takserver-le.jks"
-    sed -i.bak 's/^RENEW_WINDOW_DAYS=.*/RENEW_WINDOW_DAYS=100000/' "$R/opt/tak/renew-letsencrypt.sh"
-    FAKE_KEYTOOL=fail PATH="$bin:$PATH" bash "$R/opt/tak/renew-letsencrypt.sh" > "$R/renew.txt" 2>&1; rc=$?
+    sed -i.bak 's/^RENEW_WINDOW_DAYS=.*/RENEW_WINDOW_DAYS=100000/' "$R/$NEW_REL"
+    FAKE_KEYTOOL=fail PATH="$bin:$PATH" bash "$R/$NEW_REL" > "$R/renew.txt" 2>&1; rc=$?
     if [ "$rc" -ne 0 ] && [ "$(cat "$R/opt/tak/certs/files/takserver-le.jks")" = "OLDJKS" ] && ! grep -q '^restart takserver$' "$FAKE_LOG"; then
         ok "caddy script's renewal job: keytool fails: old keystore kept, TAK Server not restarted, exit error"
     else fail "caddy script's renewal job: keytool fails (rc $rc, keystore: $(cat "$R/opt/tak/certs/files/takserver-le.jks" 2>/dev/null || echo MISSING))" "$(tail -n 4 "$R/renew.txt")"; fi
     : > "$FAKE_LOG"
-    FAKE_KEYTOOL=ok PATH="$bin:$PATH" bash "$R/opt/tak/renew-letsencrypt.sh" > "$R/renew.txt" 2>&1; rc=$?
+    FAKE_KEYTOOL=ok PATH="$bin:$PATH" bash "$R/$NEW_REL" > "$R/renew.txt" 2>&1; rc=$?
     if [ "$rc" -eq 0 ] && grep -q NEWJKS "$R/opt/tak/certs/files/takserver-le.jks" && grep -q '^restart takserver$' "$FAKE_LOG"; then
         ok "caddy script's renewal job: good run: new keystore in place and TAK Server restarted"
     else fail "caddy script's renewal job: good run (rc $rc)" "$(tail -n 4 "$R/renew.txt")"; fi
@@ -197,7 +249,10 @@ else fail "caddy script: existing Caddyfile not saved (backup: ${cb:-none})"; fi
 [ -e "$R/opt/tak/CoreConfig.xml.backup" ] && grep -q cert_https "$R/opt/tak/CoreConfig.xml.backup" \
     && ok "caddy script: CoreConfig.xml.backup holds the file as it was before the first run" \
     || fail "caddy script: CoreConfig.xml.backup is missing or not the original"
+old_layout                      # ... and the renewal script is where an earlier version of the script put it
 make_cert; sleep 1; run_caddy   # second run: CoreConfig.xml is already edited
+if moved; then ok "caddy script: a run on an install from before moves the renewal script and removes the old one"; \
+else fail "caddy script: run on an install from before: old renewal script still there, or the unit does not run the new one"; fi
 if grep -q cert_https "$R/opt/tak/CoreConfig.xml.backup" && [ "$(ls "$R"/opt/tak/CoreConfig.xml.backup-* | wc -l | tr -d ' ')" -ge 2 ]; then
     ok "caddy script: a second run keeps the first backup and adds a new one"
 else fail "caddy script: second run replaced the first CoreConfig backup"; fi
@@ -209,11 +264,23 @@ if grep -q 'CoreConfig.xml was NOT changed' "$R/out.txt" && ! grep -q "TAK Serve
 else fail "caddy script: unmatched CoreConfig line still gets a check mark or no warning" "$(grep -n 'CoreConfig\|configured' "$R/out.txt" | head -n 4)"; fi
 
 # ---- 3. the Hardening script's renewal job -----------------------------------------------------------------------
-new_root; make_cert
-sed -n "/^    cat > \/opt\/tak\/renew-letsencrypt.sh << 'EOFRENEWAL'\$/,/^EOFRENEWAL\$/p" "$REPO/$HARDEN" | sed '1d;$d' > "$R/h-renew.raw"
-if [ ! -s "$R/h-renew.raw" ]; then fail "hardening script: could not find the renewal script text"; else
-    sed -e 's/DOMAIN_PLACEHOLDER/tak.example.com/g' -e 's/ALERT_EMAILS_PLACEHOLDER/ops@example.com/g' -e 's/ALERT_SMS_PLACEHOLDER//g' \
-        -e "s|/opt/tak|$R/opt/tak|g" -e "s|/var/lib/caddy|$R/var/lib/caddy|g" -e "s|/var/log/takserver|$R/var/log/takserver|g" "$R/h-renew.raw" > "$R/h-renew.sh"
+# The step runs the way the Hardening script runs it (set -e, the operator's alert addresses) on an install from before.
+h_step() {  # runs the renewal step of the Hardening script on $R -> sets rc, output in $R/h-step.out
+    sed -n '/^# >>> renewal-job/,/^# <<< renewal-job/p' "$REPO/$HARDEN" > "$R/h-step.raw"
+    sandbox "$R/h-step.raw" "$R/h-step.sh"
+    PATH="$bin:$PATH" bash -c 'set -e; ALERT_EMAILS=(ops@example.com); ALERT_SMS_LIST=(); . "$1"' _ "$R/h-step.sh" > "$R/h-step.out" 2>&1; rc=$?
+}
+new_root; make_cert; old_layout; h_step
+if [ ! -s "$R/h-step.raw" ]; then fail "hardening script: could not find the renewal step (renewal-job block)"; \
+elif [ "$rc" -ne 0 ] || ! moved || ! grep -q '^daemon-reload$' "$FAKE_LOG" \
+     || ! grep -q 'for email in ops@example.com; do :; done' "$R"/var/backups/takserver-cert-renewal/renew-letsencrypt.sh.backup.* 2>/dev/null; then
+    fail "hardening script: install from before: renewal script not moved (rc $rc, $(grep ExecStart "$R/$UNIT_REL"))" "$(tail -n 4 "$R/h-step.out")"
+else
+    ok "hardening script: install from before: renewal script moved to /usr/local/sbin, unit points at it, old one saved and removed"
+    : > "$FAKE_LOG"; h_step   # a second run finds the script in the new place
+    if [ "$rc" -eq 0 ] && moved && grep -q 'TAK_DOMAIN="tak.example.com"' "$R/$NEW_REL"; then ok "hardening script: second run: finds the script in /usr/local/sbin and keeps the domain"; \
+    else fail "hardening script: second run (rc $rc)" "$(tail -n 4 "$R/h-step.out")"; fi
+    cp "$R/$NEW_REL" "$R/h-renew.sh"
     hr() { : > "$FAKE_LOG"; echo OLDJKS > "$R/opt/tak/certs/files/takserver-le.jks"; PATH="$bin:$PATH" bash "$R/h-renew.sh" > "$R/h-renew.out" 2>&1; rc=$?; }
     FAKE_KEYTOOL=fail hr
     if [ "$rc" -ne 0 ] && [ "$(cat "$R/opt/tak/certs/files/takserver-le.jks" 2>/dev/null)" = "OLDJKS" ] && tak_running_at_end && grep -q '^mail' "$FAKE_LOG"; then
@@ -228,30 +295,73 @@ if [ ! -s "$R/h-renew.raw" ]; then fail "hardening script: could not find the re
         ok "hardening renewal job: good run: new keystore in place, TAK Server started"
     else fail "hardening renewal job: good run (rc $rc)" "$(tail -n 4 "$R/h-renew.out")"; fi
 fi
+# The domain comes from the script of before. A value that is not a host name, or no value: a warning, the job is not
+# changed, and the Hardening script goes on (rc 0).
+for line in 'TAK_DOMAIN=""' '# no domain line' 'TAK_DOMAIN="tak.example.com; echo MORE"' 'TAK_DOMAIN="$(echo MORE)"' 'TAK_DOMAIN="-tak.example.com"' 'TAK_DOMAIN="tak/example"'; do
+    new_root; make_cert; old_layout "$line"; h_step
+    if [ "$rc" -eq 0 ] && not_changed && grep -q 'The renewal job was NOT changed' "$R/h-step.out"; then
+        ok "hardening script: domain line '$line': warning, renewal job not changed, the script goes on"
+    else fail "hardening script: domain line '$line' (rc $rc, not changed: $(not_changed && echo yes || echo NO))" "$(tail -n 3 "$R/h-step.out")"; fi
+done
+new_root; make_cert; h_step
+if [ "$rc" -eq 0 ] && [ ! -e "$R/$NEW_REL" ] && grep -q "Let's Encrypt not configured" "$R/h-step.out"; then
+    ok "hardening script: no renewal script (the Caddy setup was not run): step skipped as before"
+else fail "hardening script: no renewal script (rc $rc)" "$(tail -n 3 "$R/h-step.out")"; fi
+state_cases "hardening script" h_step
 
 # ---- 4. the patch script's renewal job (it needs GNU grep -oP, so it runs where that exists: CI, the Linux test boxes) ----
 if echo 'for email in a@b; do' | grep -oP '(?<=for email in ).*?(?=;)' > /dev/null 2>&1; then
     new_root; make_cert
-    printf '#!/bin/bash\nTAK_DOMAIN="tak.example.com"\nfor email in ops@example.com; do :; done\n' > "$R/opt/tak/renew-letsencrypt.sh"
+    old_layout
     sandbox "$REPO/$PATCH" "$R/patch.sh"
     PATH="$bin:$PATH" bash "$R/patch.sh" > "$R/patch.out" 2>&1
     # run it a second time the same day: the customer's original job must still be there under its own backup name
     sleep 1; PATH="$bin:$PATH" bash "$R/patch.sh" > "$R/patch2.out" 2>&1
-    if [ "$(ls "$R"/opt/tak/renew-letsencrypt.sh.backup.* 2>/dev/null | wc -l | tr -d ' ')" = 2 ] && grep -q 'for email in ops@example.com; do :; done' "$R"/opt/tak/renew-letsencrypt.sh.backup.* 2>/dev/null \
-        && grep -l 'for email in ops@example.com; do :; done' "$R"/opt/tak/renew-letsencrypt.sh.backup.* | head -1 | xargs grep -q 'TAK_DOMAIN="tak.example.com"'; then
+    BK="$R/var/backups/takserver-cert-renewal"
+    if [ "$(ls "$BK"/renew-letsencrypt.sh.backup.* 2>/dev/null | wc -l | tr -d ' ')" = 2 ] && grep -q 'for email in ops@example.com; do :; done' "$BK"/renew-letsencrypt.sh.backup.* 2>/dev/null \
+        && grep -l 'for email in ops@example.com; do :; done' "$BK"/renew-letsencrypt.sh.backup.* | head -1 | xargs grep -q 'TAK_DOMAIN="tak.example.com"'; then
         ok "patch script: run twice, the first backup (the customer's original job) is not overwritten by the second"
-    else fail "patch script: two runs left $(ls "$R"/opt/tak/renew-letsencrypt.sh.backup.* 2>/dev/null | wc -l | tr -d ' ') backup(s), expected 2 (the original is lost)" "$(tail -n 3 "$R/patch2.out")"; fi
-    if [ -x "$R/opt/tak/renew-letsencrypt.sh" ] && bash -n "$R/opt/tak/renew-letsencrypt.sh"; then
+    else fail "patch script: two runs left $(ls "$BK"/renew-letsencrypt.sh.backup.* 2>/dev/null | wc -l | tr -d ' ') backup(s), expected 2 (the original is lost)" "$(tail -n 3 "$R/patch2.out")"; fi
+    if moved && grep -q '^daemon-reload$' "$FAKE_LOG" && [ "$(mode_of "$BK")" = "700" ] && [ -z "$(ls "$R"/opt/tak/renew-letsencrypt.sh* 2>/dev/null)" ]; then
+        ok "patch script: install from before: renewal script moved to /usr/local/sbin, unit points at it, backups in a root-only folder"
+    else fail "patch script: install from before: renewal script not moved ($(grep ExecStart "$R/$UNIT_REL"), left in TAK Server's folder: $(ls "$R"/opt/tak/ | tr '\n' ' '))" "$(tail -n 3 "$R/patch.out")"; fi
+    if [ -x "$R/$NEW_REL" ] && bash -n "$R/$NEW_REL"; then
         echo OLDJKS > "$R/opt/tak/certs/files/takserver-le.jks"; touch -d '2000-01-01' "$R/opt/tak/certs/files/takserver-le.jks" 2>/dev/null || touch -t 200001010000 "$R/opt/tak/certs/files/takserver-le.jks"
-        : > "$FAKE_LOG"; FAKE_KEYTOOL=fail PATH="$bin:$PATH" bash "$R/opt/tak/renew-letsencrypt.sh" > "$R/p-renew.out" 2>&1; rc=$?
+        : > "$FAKE_LOG"; FAKE_KEYTOOL=fail PATH="$bin:$PATH" bash "$R/$NEW_REL" > "$R/p-renew.out" 2>&1; rc=$?
         if [ "$rc" -ne 0 ] && [ "$(cat "$R/opt/tak/certs/files/takserver-le.jks")" = "OLDJKS" ] && ! grep -q '^restart takserver$' "$FAKE_LOG"; then
             ok "patch script's renewal job: keytool fails: old keystore kept, TAK Server not restarted"
         else fail "patch script's renewal job: keytool fails (rc $rc, keystore: $(cat "$R/opt/tak/certs/files/takserver-le.jks" 2>/dev/null || echo MISSING))" "$(tail -n 4 "$R/p-renew.out")"; fi
-        : > "$FAKE_LOG"; FAKE_KEYTOOL=ok PATH="$bin:$PATH" bash "$R/opt/tak/renew-letsencrypt.sh" > "$R/p-renew.out" 2>&1; rc=$?
+        : > "$FAKE_LOG"; FAKE_KEYTOOL=ok PATH="$bin:$PATH" bash "$R/$NEW_REL" > "$R/p-renew.out" 2>&1; rc=$?
         if [ "$rc" -eq 0 ] && grep -q NEWJKS "$R/opt/tak/certs/files/takserver-le.jks" && grep -q '^restart takserver$' "$FAKE_LOG"; then
             ok "patch script's renewal job: good run: new keystore in place, TAK Server restarted"
         else fail "patch script's renewal job: good run (rc $rc)" "$(tail -n 4 "$R/p-renew.out")"; fi
     else fail "patch script: did not write a renewal script that parses" "$(tail -n 5 "$R/patch.out")"; fi
+    # The domain and the alert emails come from the script of before. A value that is not a host name or an email
+    # list stops the patch before it changes anything.
+    p_case() { new_root; make_cert; old_layout "$@"; sandbox "$REPO/$PATCH" "$R/patch.sh"; PATH="$bin:$PATH" bash "$R/patch.sh" > "$R/patch.out" 2>&1; rc=$?; }
+    for line in 'TAK_DOMAIN=""' '# no domain line' 'TAK_DOMAIN="tak.example.com; echo MORE"' 'TAK_DOMAIN="$(echo MORE)"' 'TAK_DOMAIN=".example.com"'; do
+        p_case "$line"
+        if [ "$rc" -ne 0 ] && not_changed && grep -q '^ERROR' "$R/patch.out"; then ok "patch script: domain line '$line': stops, nothing changed"
+        else fail "patch script: domain line '$line' (rc $rc, not changed: $(not_changed && echo yes || echo NO))" "$(tail -n 3 "$R/patch.out")"; fi
+    done
+    for line in 'for email in ops@example.com $(echo MORE); do :; done' 'for email in ops@example.com`echo MORE`; do :; done' 'for email in "ops@example.com"; do :; done' 'for email in $ALERTS; do :; done'; do
+        p_case 'TAK_DOMAIN="tak.example.com"' "$line"
+        if [ "$rc" -ne 0 ] && not_changed && grep -q '^ERROR: The alert email list' "$R/patch.out"; then ok "patch script: email line '$line': stops, nothing changed"
+        else fail "patch script: email line '$line' (rc $rc, not changed: $(not_changed && echo yes || echo NO))" "$(tail -n 3 "$R/patch.out")"; fi
+    done
+    p_case 'TAK_DOMAIN="tak.example.com"' 'for email in ops@example.com second.name+tak@example.org; do :; done'
+    if [ "$rc" -eq 0 ] && moved && [ "$(grep -c '^ *for email in ops@example.com second.name+tak@example.org; do$' "$R/$NEW_REL")" = 2 ]; then
+        ok "patch script: two alert emails are kept in the new renewal script"
+    else fail "patch script: two alert emails (rc $rc)" "$(grep -n 'for email in' "$R/$NEW_REL" 2>/dev/null)" "$(tail -n 3 "$R/patch.out")"; fi
+    p_case 'TAK_DOMAIN="tak.example.com"' '# no email line'
+    if [ "$rc" -eq 0 ] && moved && [ "$(grep -c '^ *for email in root@localhost; do$' "$R/$NEW_REL")" = 2 ]; then
+        ok "patch script: no alert email in the script of before: root@localhost, as before"
+    else fail "patch script: no alert email (rc $rc)" "$(tail -n 3 "$R/patch.out")"; fi
+    new_root; make_cert; sandbox "$REPO/$PATCH" "$R/patch.sh"; PATH="$bin:$PATH" bash "$R/patch.sh" > "$R/patch.out" 2>&1; rc=$?
+    if [ "$rc" -ne 0 ] && [ ! -e "$R/$NEW_REL" ] && grep -q 'No renewal script found' "$R/patch.out"; then ok "patch script: no renewal script: stops with its message"
+    else fail "patch script: no renewal script (rc $rc)" "$(tail -n 3 "$R/patch.out")"; fi
+    p_run() { sandbox "$REPO/$PATCH" "$R/patch.sh"; PATH="$bin:$PATH" bash "$R/patch.sh" > "$R/patch.out" 2>&1; rc=$?; }
+    state_cases "patch script" p_run
 else
     echo "skip patch script run: this grep has no -P (the CI runner and the Linux boxes do)"
 fi

@@ -244,7 +244,10 @@ cert_subject_field() {
 # and 500 says CertificateSigning is missing.
 enrollment_status() {
     if [ -n "${TAK_VERIFY_USER:-}" ]; then
-        curl -sk -o /dev/null -w '%{http_code}' --max-time 15 -u "${TAK_VERIFY_USER}:${TAK_VERIFY_PASSWORD:-}" https://127.0.0.1:8446/Marti/api/tls/config 2>/dev/null || true
+        # The login goes in on stdin (curl -K -), not on the command line: every user on the machine can read a command line in ps (ops #2487)
+        local cu="${TAK_VERIFY_USER}:${TAK_VERIFY_PASSWORD:-}"
+        cu=${cu//\\/\\\\}; cu=${cu//\"/\\\"}
+        printf 'user = "%s"\n' "$cu" | curl -sk -o /dev/null -w '%{http_code}' --max-time 15 -K - https://127.0.0.1:8446/Marti/api/tls/config 2>/dev/null || true
     else
         curl -sk -o /dev/null -w '%{http_code}' --max-time 15 https://127.0.0.1:8446/Marti/api/tls/config 2>/dev/null || true
     fi

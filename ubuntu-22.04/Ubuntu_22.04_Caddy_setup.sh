@@ -67,23 +67,27 @@ trap start_tak_if_left_stopped EXIT
 # rebuild_keystore CRT KEY NAME JKS: makes TAK Server's keystore from Caddy's certificate and swaps it in only when the
 # new one is good. The old keystore is never removed first and /tmp is not used, so a failed keytool, or a leftover file
 # from an earlier run, cannot leave TAK Server with no keystore or with a stale one (ops #1321).
-# Returns 0 with the new keystore in place, or 1 with the old one untouched. TAK_OWNER is for the tests.
+# The keystore is built and checked in a work folder that only root can read. The last step, the write into TAK Server's
+# folder, runs as the account that owns the keystore (with no terminal): that account makes a new file there and renames
+# it over the old one, in one step. This script itself writes nothing in that folder and changes no owner or mode there.
+# Returns 0 with the new keystore in place (mode 600), or 1 with the old one untouched. TAK_OWNER is for the tests.
 rebuild_keystore() {
-    local crt="$1" key="$2" name="$3" jks="$4" work new
+    local crt="$1" key="$2" name="$3" jks="$4" owner="${TAK_OWNER:-tak:tak}" work rc=1
     work=$(mktemp -d) || return 1
-    new="$(dirname "$jks")/.takserver-le.jks.new.$$"
     if openssl pkcs12 -export -in "$crt" -inkey "$key" -out "$work/le.p12" -name "$name" -password pass:atakatak \
         && keytool -importkeystore -srcstorepass atakatak -deststorepass atakatak -destkeystore "$work/le.jks" \
             -srckeystore "$work/le.p12" -srcstoretype pkcs12 -noprompt \
         && keytool -list -keystore "$work/le.jks" -storepass atakatak > /dev/null 2>&1 \
-        && cp "$work/le.jks" "$new" \
-        && chown "${TAK_OWNER:-tak:tak}" "$new" && chmod 600 "$new" \
-        && mv -f "$new" "$jks"; then
-        rm -rf "$work"
-        return 0
+        && setsid -w runuser -u "${owner%%:*}" -- sh -c '
+            umask 077
+            new=$(mktemp "${1%/*}/.takserver-le.jks.XXXXXXXX") || exit 1
+            if cat > "$new" && mv -fT "$new" "$1"; then exit 0; fi
+            rm -f "$new"
+            exit 1' sh "$jks" < "$work/le.jks"; then
+        rc=0
     fi
-    rm -rf "$work"; rm -f "$new"
-    return 1
+    rm -rf "$work"
+    return "$rc"
 }
 # <<< keystore-swap
 
@@ -328,8 +332,11 @@ echo "=========================================="
 echo "Step 7: Creating Certificate Renewal Script"
 echo "=========================================="
 
-# Create renewal script
-cat > /opt/tak/renew-letsencrypt.sh << 'EOFRENEW'
+# Create renewal script. It runs as root, so it is kept in a folder that only root can write to, and only root can
+# read or run it (mode 700 before any text goes in).
+mkdir -p /usr/local/sbin
+install -m 700 /dev/null /usr/local/sbin/takserver-renew-letsencrypt.sh
+cat > /usr/local/sbin/takserver-renew-letsencrypt.sh << 'EOFRENEW'
 #!/bin/bash
 # TAK Server Let's Encrypt Certificate Renewal helper (with TAK keystore refresh)
 # - Caddy is expected to be running continuously for reverse-proxy + auto-renewals.
@@ -383,23 +390,27 @@ sleep 15
 # rebuild_keystore CRT KEY NAME JKS: makes TAK Server's keystore from Caddy's certificate and swaps it in only when the
 # new one is good. The old keystore is never removed first and /tmp is not used, so a failed keytool, or a leftover file
 # from an earlier run, cannot leave TAK Server with no keystore or with a stale one (ops #1321).
-# Returns 0 with the new keystore in place, or 1 with the old one untouched. TAK_OWNER is for the tests.
+# The keystore is built and checked in a work folder that only root can read. The last step, the write into TAK Server's
+# folder, runs as the account that owns the keystore (with no terminal): that account makes a new file there and renames
+# it over the old one, in one step. This script itself writes nothing in that folder and changes no owner or mode there.
+# Returns 0 with the new keystore in place (mode 600), or 1 with the old one untouched. TAK_OWNER is for the tests.
 rebuild_keystore() {
-    local crt="$1" key="$2" name="$3" jks="$4" work new
+    local crt="$1" key="$2" name="$3" jks="$4" owner="${TAK_OWNER:-tak:tak}" work rc=1
     work=$(mktemp -d) || return 1
-    new="$(dirname "$jks")/.takserver-le.jks.new.$$"
     if openssl pkcs12 -export -in "$crt" -inkey "$key" -out "$work/le.p12" -name "$name" -password pass:atakatak \
         && keytool -importkeystore -srcstorepass atakatak -deststorepass atakatak -destkeystore "$work/le.jks" \
             -srckeystore "$work/le.p12" -srcstoretype pkcs12 -noprompt \
         && keytool -list -keystore "$work/le.jks" -storepass atakatak > /dev/null 2>&1 \
-        && cp "$work/le.jks" "$new" \
-        && chown "${TAK_OWNER:-tak:tak}" "$new" && chmod 600 "$new" \
-        && mv -f "$new" "$jks"; then
-        rm -rf "$work"
-        return 0
+        && setsid -w runuser -u "${owner%%:*}" -- sh -c '
+            umask 077
+            new=$(mktemp "${1%/*}/.takserver-le.jks.XXXXXXXX") || exit 1
+            if cat > "$new" && mv -fT "$new" "$1"; then exit 0; fi
+            rm -f "$new"
+            exit 1' sh "$jks" < "$work/le.jks"; then
+        rc=0
     fi
-    rm -rf "$work"; rm -f "$new"
-    return 1
+    rm -rf "$work"
+    return "$rc"
 }
 # <<< keystore-swap
 
@@ -416,9 +427,7 @@ log "TAK keystore refreshed and TAK restarted."
 EOFRENEW
 
 # Replace domain placeholder
-sed -i "s/DOMAIN_PLACEHOLDER/$TAK_DOMAIN/g" /opt/tak/renew-letsencrypt.sh
-
-chmod +x /opt/tak/renew-letsencrypt.sh
+sed -i "s/DOMAIN_PLACEHOLDER/$TAK_DOMAIN/g" /usr/local/sbin/takserver-renew-letsencrypt.sh
 
 echo "✓ Renewal script created"
 
@@ -435,7 +444,7 @@ After=network.target
 
 [Service]
 Type=oneshot
-ExecStart=/opt/tak/renew-letsencrypt.sh
+ExecStart=/usr/local/sbin/takserver-renew-letsencrypt.sh
 EOF
 
 # Create systemd timer (runs monthly)
@@ -456,6 +465,12 @@ EOF
 systemctl daemon-reload
 systemctl enable takserver-cert-renewal.timer
 systemctl start takserver-cert-renewal.timer
+
+# An earlier version of this script kept the renewal script in TAK Server's folder. The timer now runs the one in
+# /usr/local/sbin, so the old copy goes.
+if [ -e /opt/tak/renew-letsencrypt.sh ] || [ -L /opt/tak/renew-letsencrypt.sh ]; then
+    rm -f /opt/tak/renew-letsencrypt.sh || echo "WARNING: Could not remove the old /opt/tak/renew-letsencrypt.sh. Remove it by hand."
+fi
 
 echo "✓ Auto-renewal timer configured"
 
@@ -496,7 +511,7 @@ echo ""
 echo "Renewal Management:"
 echo "  Check timer status: systemctl status takserver-cert-renewal.timer"
 echo "  View renewal log: cat /var/log/takserver-cert-renewal.log"
-echo "  Manual renewal: sudo /opt/tak/renew-letsencrypt.sh"
+echo "  Manual renewal: sudo /usr/local/sbin/takserver-renew-letsencrypt.sh"
 echo ""
 echo "Firewall Ports (UFW):"
 echo "  80/tcp - HTTP (for Let's Encrypt challenges during renewal)"

@@ -21,6 +21,10 @@
 #   --yes              do not ask before stopping TAK Server
 #   --force            swap even when the new image has the same PostgreSQL version
 #   --container NAME   the TAK Server container (only needed when there is more than one)
+#   --db-loopback      move the database port (5432) to this machine only, without asking
+#   --keep-db-port     keep the database port as it is, without asking (a second server reaches the database over the network)
+# An install made before the loopback fix publishes 5432 on every network interface. The script says so and asks whether to
+# move it to 127.0.0.1 (the default is yes). With --yes and neither option it changes nothing about the port and warns.
 # Needs the extracted TAK Server bundle folder the installer used (the one with docker/ and tak/ in it). The database data must live in
 # the tak-db-data folder (hardened 5.8 bundles, or PERSIST_DB=true) or a Docker volume. Standard 5.6/5.7 bundles keep the data inside the
 # container: the script stops for those and changes nothing. Compose installs are not changed either (see DEPLOYMENT-GUIDE.md).
@@ -218,14 +222,45 @@ roll_back() {
     return 0
 }
 
+# >>> db-port-loopback (ops #2487; tested by .github/ci/test_docker_update_db.sh)
+# The database port rule of an old install is copied to the new container. PORTS is one "HostIp:HostPort:ContainerPort/proto" per line
+# (an empty HostIp means every interface). db_port_exposed prints the lines for container port 5432 whose HostIp is not loopback.
+db_port_exposed() {
+    local line cport rest hport ip
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        cport=${line##*:}; rest=${line%:*}
+        case "$cport" in 5432|5432/*) ;; *) continue ;; esac
+        case "$rest" in *:*) hport=${rest##*:}; ip=${rest%:*} ;; *) hport=$rest; ip="" ;; esac
+        case "$ip" in 127.*|::1|"[::1]"|localhost) continue ;; esac
+        echo "$line"
+    done <<< "$1"
+}
+# Rewrites those lines to 127.0.0.1 and leaves every other line as it was.
+db_port_to_loopback() {
+    local line cport rest hport
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        if [ -n "$(db_port_exposed "$line")" ]; then
+            cport=${line##*:}; rest=${line%:*}; hport=${rest##*:}
+            echo "127.0.0.1:${hport}:${cport}"
+        else
+            echo "$line"
+        fi
+    done <<< "$1"
+}
+# <<< db-port-loopback
+
 main() {
-    local ASSUME_YES=false FORCE=false CONTAINER="" DOCKER
+    local ASSUME_YES=false FORCE=false CONTAINER="" DOCKER DB_PORT_MODE=ask
     while [ $# -gt 0 ]; do
         case "$1" in
             --yes|-y) ASSUME_YES=true ;;
             --force) FORCE=true ;;
+            --db-loopback) DB_PORT_MODE=loopback ;;
+            --keep-db-port) DB_PORT_MODE=keep ;;
             --container) CONTAINER="${2:-}"; shift ;;
-            -h|--help) sed -n 2,28p "$0"; return 0 ;;
+            -h|--help) sed -n 2,32p "$0"; return 0 ;;
             *) err "Unknown option: $1 (see --help)"; return 2 ;;
         esac
         shift
@@ -362,6 +397,34 @@ main() {
         return 1
     fi
 
+    # --- 2b. an install made before the loopback fix publishes 5432 on every interface. TAK Server reaches the database over the
+    # Docker network, so one server does not need that. A second server that connects over the network does.
+    local EXPOSED PORT_NOTE=""
+    EXPOSED=$(db_port_exposed "$PORTS")
+    if [ -n "$EXPOSED" ]; then
+        echo ""
+        warn "The database port (5432) is published on every network interface of this machine: $(echo "$EXPOSED" | tr '\n' ' ')"
+        echo "  Docker bypasses ufw and firewalld, so anyone who can reach this machine can try to connect to the database."
+        echo "  TAK Server on this machine does not need that: it reaches the database over the Docker network."
+        echo "  Keep it open only if ANOTHER server connects to this database over the network (a two-server setup)."
+        if [ "$DB_PORT_MODE" = ask ]; then
+            if [ "$ASSUME_YES" = true ]; then
+                DB_PORT_MODE=keep
+                echo "  --yes was given without --db-loopback, so the port stays as it is. Run again with --db-loopback to close it."
+            else
+                local port_answer=""
+                read -r -p "  Move the database port to this machine only (127.0.0.1)? Answer n for a two-server setup. [Y/n] " port_answer || true
+                case "$port_answer" in n|N|no|NO) DB_PORT_MODE=keep ;; *) DB_PORT_MODE=loopback ;; esac
+            fi
+        fi
+        if [ "$DB_PORT_MODE" = loopback ]; then
+            PORTS=$(db_port_to_loopback "$PORTS")
+            PORT_NOTE="The database port is now on this machine only (127.0.0.1)."
+        else
+            PORT_NOTE="The database port is still on every network interface (kept on purpose)."
+        fi
+    fi
+
     # --- 3. ask, then back up
     echo ""
     echo "  The database goes from PostgreSQL ${CUR_VER} to ${NEW_VER}. TAK Server stops for about 2 to 5 minutes; clients reconnect on their own."
@@ -451,6 +514,7 @@ main() {
     $DOCKER rmi "$NEWTAG" > /dev/null 2>&1 || true
     echo ""
     log "Done. The database runs PostgreSQL ${RUN_VER} (it was ${CUR_VER}) and TAK Server is connected to it."
+    [ -n "$PORT_NOTE" ] && echo "  $PORT_NOTE"
     echo "  Backup:             $BACKUP"
     echo "  Old container kept: $OLD (stopped)"
     echo "  Old image kept:     $OLDTAG"

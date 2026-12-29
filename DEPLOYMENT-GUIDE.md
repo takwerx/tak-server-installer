@@ -319,7 +319,7 @@ What the guide expects at a high level (matches `docker/tak-docker-install.sh`):
 
 For the newest PDF, always check [TAK.gov](https://tak.gov) in case the bundled copy is behind your deployment.
 
-**DB image base (5.6 / 5.7 standard bundles):** their `docker/Dockerfile.takserver-db` starts `FROM postgres:15.1`, which is Debian bullseye. The PostgreSQL apt repo for bullseye has been retired, so that build now fails at the `apt-get` step. `tak-docker-install.sh` builds from a patched copy (`Dockerfile.takserver-db.patched`) based on `postgres:15-bookworm` (same PostgreSQL 15) and logs the swap; the bundle's own file is not changed. Hardened bundles are not touched. Set `DB_BASE_IMAGE=""` in the script to build the bundle as-is. Building by hand, make the same one-line change first:
+**DB image base (5.6 / 5.7 standard bundles):** their `docker/Dockerfile.takserver-db` starts `FROM postgres:15.1`, which is Debian bullseye. The PostgreSQL apt repo for bullseye has been retired, so that build now fails at the `apt-get` step. `tak-docker-install.sh` builds from a patched copy (`Dockerfile.takserver-db.patched`) based on `postgres:15-bookworm` (same PostgreSQL 15) and logs the swap; the bundle's own file is not changed. Hardened bundles are not touched. The one exception is the 5.7 hardened ZIP (`takserver-docker-hardened-5.7-*`): its database image comes from Iron Bank (registry1.dso.mil), which refuses an anonymous pull, so the script refuses that ZIP and says to use the standard 5.7 ZIP or a 5.8 or later hardened ZIP. Set `DB_BASE_IMAGE=""` in the script to build the bundle as-is. Building by hand, make the same one-line change first:
 
 ```bash
 sed -i 's#^FROM postgres:15.1#FROM postgres:15-bookworm#' docker/Dockerfile.takserver-db
@@ -425,7 +425,7 @@ docker compose up -d
 
 - Uses the **Docker ZIP**, not RPM/DEB.
 - **Caddy** and **hardening / Guard Dog** scripts in this repo target **systemd + `/opt/tak`** installs; they are not applied automatically to Docker. Use container logs, host monitoring, or your orchestrator for health checks.
-- Default client cert password remains **`atakatak`** unless you change it in the script.
+- Default client cert password remains **`atakatak`** unless you change it in the script. This is the TAK Server default, and the clients and the documentation expect it. Anyone who gets a `.p12` file can open it with that password, so move certificate files over a safe channel and change the password if the files leave your control.
 
 ### Verify
 
@@ -461,7 +461,16 @@ sudo ./docker/tak-docker-firewall.sh persist 8089 8443 8446
 ```bash
 docker ps --format '{{.Names}}\t{{.Ports}}'          # want 8444, 9000, 9001 shown as 127.0.0.1:...
 sudo iptables -S TAK-DOCKER-FW                       # want RETURN for 8089, 8443, 8446, then DROP
+sudo ./docker/tak-docker-firewall.sh check 8089 8443 8446   # read-only report, exit 1 on any FAIL
 ```
+
+`check` changes nothing. It reports, for IPv4 and for IPv6:
+
+- the rule set is the first rule in `DOCKER-USER` and lets through exactly the ports you list;
+- each published port is open or closed;
+- whether a port that `docker-proxy` serves on `[::]` (IPv6) is covered by an active `ufw`. The rule set cannot filter these ports. A port you did not list shows `FAIL` unless `ufw` is active. Bind that port to `127.0.0.1` in `docker run -p`, or turn on `ufw`.
+
+If Docker has its own IPv6 `DOCKER-USER` chain, the same rule set is installed for IPv6 too. If it has none, the script installs IPv4 rules only and says so.
 
 ### Installed with v1.0.1 or older? Turn on ATAK sign-in (port 8446) and fix certificates and health
 
@@ -526,7 +535,7 @@ What it does:
 1. Rebuilds the database image from the bundle you installed with (`--pull --no-cache`, so it takes the newest base image and PostgreSQL packages). TAK Server keeps running during the build, which takes a few minutes.
 2. Compares versions. If the rebuilt image has the same PostgreSQL as the running database it says `Already up to date` and changes nothing. PostgreSQL publishes new minor versions often: run the script now and then, and after each release.
 3. Writes a full backup (`tak-db-backup-<version>-<date>.sql`, readable by its owner only) next to the `tak` folder.
-4. Stops TAK Server and the database, keeps the old database container and image under new names, and starts a new database container from the new image on the same data (the same mounted folder, network and loopback-only port 5432). TAK Server is down for about 2 to 5 minutes. Clients reconnect on their own.
+4. Stops TAK Server and the database, keeps the old database container and image under new names, and starts a new database container from the new image on the same data (the same mounted folder, network and port 5432; see "Database port (5432)" below for installs that publish it on every interface). TAK Server is down for about 2 to 5 minutes. Clients reconnect on their own.
 5. Checks that the database reports the new version, has the same tables and at least the same rows, and that TAK Server holds a connection to it. If any check fails it puts the old container and image back and starts them.
 
 It asks once before stopping TAK Server; `--yes` skips the question and `--force` swaps even when the version is the same. When you are sure all is well (a few days), free the space with the two commands it prints (`docker rm ...` and `docker rmi ...`). The data is not copied: the new container uses the same data folder, and a PostgreSQL minor version reads the same data as the one before.
@@ -558,6 +567,13 @@ If you made the archive folder yourself, or set your own `archive_command`, the 
 ### Database port (5432)
 
 TAK Server reaches PostgreSQL over the Docker network (`tak-database`), so the database port only needs to be reachable from the host itself. The script and Compose file publish it on **`127.0.0.1:5432`** only. Docker-published ports bypass `ufw`/`firewalld`, so don't rely on the host firewall to keep 5432 closed.
+
+**Installs made before the loopback default** publish 5432 on every interface. `./docker/tak-docker-update-db.sh` looks at this and, when the port is open on every interface, tells you and asks whether to move it to `127.0.0.1` (the default answer is yes). Two options skip the question:
+
+- `--db-loopback` moves the port to `127.0.0.1` during the update.
+- `--keep-db-port` keeps the port as it is. Use this when a second server connects to this database over the network (a two-server setup).
+
+With only `--yes`, the script keeps an open port and warns, so a script that ran before still works. Run it once more with `--db-loopback` to close the port.
 
 **Check an existing install** (run on the TAK host):
 
@@ -703,7 +719,7 @@ cat /var/log/takserver-cert-renewal.log
 
 
 Manual renewal (if needed):
-  sudo /opt/tak/renew-letsencrypt.sh
+  sudo /usr/local/sbin/takserver-renew-letsencrypt.sh
 
 Renewal process:
 1. Stops TAK Server
@@ -885,7 +901,7 @@ For guaranteed SMS delivery, consider Twilio API:
    - TAK Server process check (every 1 minute, alerts after 3 failures)
    - Certificate expiry check (daily)
 8. Creates systemd timers for all monitors
-9. Installs health check endpoint on port 8080
+9. Installs health check endpoint on port 8080 (local only by default, runs as the unprivileged user `nobody`; you are asked whether to open the port to the network)
 10. Configures Let's Encrypt renewal notifications
 11. Sets up log rotation
 
@@ -943,7 +959,7 @@ Active Guard Dogs:
   • Email alerts only
 
 Health Endpoint:
-- HTTP endpoint on port 8080
+- HTTP endpoint on port 8080 (listens on 127.0.0.1 unless you chose to open it at the health check question; set `TAK_HEALTH_PUBLIC=yes` to answer yes without a prompt)
 - Returns 200 if TAK healthy, 503 if unhealthy
 - For external monitoring (UptimeRobot, etc.)
 - Checks messaging and api services
@@ -1116,7 +1132,7 @@ ps -ef | grep spring.profiles.active
   - spring.profiles.active=plugins
   - spring.profiles.active=retention
 
-For comprehensive monitoring, set up UptimeRobot (free):
+For comprehensive monitoring, set up UptimeRobot (free). UptimeRobot reads the health check from outside, so at the question "Open port 8080 so an outside monitor can reach the health check?" answer **y** (or run the script with `TAK_HEALTH_PUBLIC=yes`). With the default answer (n) the endpoint listens on 127.0.0.1 only and port 8080 stays closed in `ufw`. To open it later, run the hardening script again and answer y.
 
 1. Create account at uptimerobot.com
 
@@ -1253,7 +1269,7 @@ Rocky Linux 9 / RHEL 9 (firewall-cmd):
   8446/tcp - Certificate enrollment
   80/tcp   - Let's Encrypt (if using Caddy)
   443/tcp  - Let's Encrypt (if using Caddy)
-  8080/tcp - Health endpoint (if using external monitoring)
+  8080/tcp - Health endpoint (only if you answered yes to opening it for external monitoring)
 
 Ubuntu 22.04 (ufw):
   Same ports as above
@@ -1800,7 +1816,7 @@ Certificate renewal failed:
 1. Check renewal log: /var/log/takserver-cert-renewal.log
 2. Verify DNS still pointing to server
 3. Check ports 80/443 still open
-4. Manual renewal: /opt/tak/renew-letsencrypt.sh
+4. Manual renewal: sudo /usr/local/sbin/takserver-renew-letsencrypt.sh
 5. Check Caddy status: systemctl status caddy
 
 TAK Server won't start after renewal:
@@ -1975,7 +1991,7 @@ Certificate expired:
 
 2. For Let's Encrypt:
    - Verify auto-renewal timer: systemctl status takserver-cert-renewal.timer
-   - Manual renewal: /opt/tak/renew-letsencrypt.sh
+   - Manual renewal: sudo /usr/local/sbin/takserver-renew-letsencrypt.sh
 
 3. For self-signed:
    - Generate new certificates

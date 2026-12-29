@@ -170,7 +170,7 @@ sudo ./Ubuntu_22.04_TAK_Server_Hardening.sh
 - Tunes TCP keepalive settings
 - Installs **7 Guard Dog monitors**
 - Configures email/SMS alerts
-- Creates health endpoint (port 8080)
+- Creates health endpoint (port 8080, this machine only unless you open it for an outside monitor)
 
 **Guard Dogs Monitor:**
 1. Port 8089 health (every 1 min)
@@ -211,7 +211,7 @@ The scripts automatically configure these ports:
 - **8446/tcp** - Certificate enrollment
 - **80/tcp** - HTTP (only if using Caddy for SSL)
 - **443/tcp** - HTTPS (only if using Caddy for SSL)
-- **8080/tcp** - Health endpoint (only if using hardening)
+- **8080/tcp** - Health endpoint (only if using hardening and you chose to open it for an outside monitor)
 
 ---
 

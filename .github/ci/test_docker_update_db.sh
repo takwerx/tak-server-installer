@@ -52,7 +52,7 @@ case "$1" in
       *'"/opt/tak"'*) echo "$FAKE_TAK" ;;
       *'{{.Destination}}'*) echo /opt/tak; [ -n "${FAKE_NO_DATA_MOUNT:-}" ] || echo /var/lib/postgresql/data ;;
       *Networks*) echo takserver-5.8-RELEASE-75 ;;
-      *PortBindings*) echo "127.0.0.1:5432:5432/tcp" ;;
+      *PortBindings*) printf '%b\n' "${FAKE_PORTS:-127.0.0.1:5432:5432/tcp}" ;;
       *RestartPolicy*) echo "${FAKE_RESTART:-no}" ;;
       *'{{.Image}}'*) echo sha256:old ;;
     esac ;;
@@ -103,7 +103,7 @@ EOF
   FAKE_NAMES="takserver-db-5.8-RELEASE-75 takserver-5.8-RELEASE-75"
   export FAKE_STATE FAKE_TAK FAKE_LOG FAKE_NAMES UPDATE_POLL_SECONDS=0
   unset FAKE_COMPOSE FAKE_NO_DATA_MOUNT FAKE_RESTART FAKE_CUR FAKE_IMG_NEW FAKE_RUN_NEW FAKE_TABLES FAKE_TABLES_NEW FAKE_COUNT FAKE_COUNT_NEW
-  unset FAKE_NEWDB_DEAD FAKE_TAK_CONN FAKE_DUMP_BAD FAKE_BUILD_FAIL FAKE_STOP_FAIL FAKE_UID_NEW
+  unset FAKE_NEWDB_DEAD FAKE_TAK_CONN FAKE_DUMP_BAD FAKE_BUILD_FAIL FAKE_STOP_FAIL FAKE_UID_NEW FAKE_PORTS
 }
 at() { grep -n -m1 -E -- "$2" "$work/$1/docker.log" | cut -d: -f1; }   # line of the first call matching $2 (empty if none)
 has() { grep -qE -- "$2" "$work/$1/docker.log"; }
@@ -199,6 +199,38 @@ if [ "$rc" -ne 0 ] && rolled_back t17 && grep -q 'did not connect' "$work/out.tx
 new_box t18; export FAKE_RESTART=unless-stopped
 run --yes
 if has t18 '^docker create .* --restart unless-stopped '; then ok "the old container's restart policy is carried over"; else fail "the restart policy was dropped" "$(grep '^docker create' "$work/t18/docker.log")"; fi
+
+# --- 6. ops #2487: an install made before the loopback default publishes 5432 on every interface. The update offers to close it.
+# the two functions alone (cut out of the script, so a copy that drifts cannot hide a bug)
+eval "$(sed -n '/^# >>> db-port-loopback/,/^# <<< db-port-loopback/p' "$UPDATE")"
+if command -v db_port_exposed >/dev/null 2>&1 && command -v db_port_to_loopback >/dev/null 2>&1; then
+  P=$':5432:5432/tcp\n0.0.0.0:5432:5432/tcp\n127.0.0.1:5432:5432/tcp\n::1:5432:5432/tcp\n10.0.0.5:5432:5432/tcp\n:8080:8080/tcp'
+  got=$(db_port_exposed "$P" | tr '\n' ' ')
+  if [ "$got" = ':5432:5432/tcp 0.0.0.0:5432:5432/tcp 10.0.0.5:5432:5432/tcp ' ]; then ok "db_port_exposed lists the 5432 rules on every interface or an outside address, not loopback and not other ports"; else fail "db_port_exposed listed the wrong rules: $got"; fi
+  got=$(db_port_to_loopback "$P" | tr '\n' ' ')
+  if [ "$got" = '127.0.0.1:5432:5432/tcp 127.0.0.1:5432:5432/tcp 127.0.0.1:5432:5432/tcp ::1:5432:5432/tcp 127.0.0.1:5432:5432/tcp :8080:8080/tcp ' ]; then ok "db_port_to_loopback moves only the exposed 5432 rules to 127.0.0.1 and keeps the rest"; else fail "db_port_to_loopback changed the wrong rules: $got"; fi
+else
+  fail "db_port_exposed / db_port_to_loopback do not exist: an old install keeps 5432 open on every interface (Docker skips ufw)"
+fi
+EXPO=':5432:5432/tcp'
+new_box t19; export FAKE_PORTS="$EXPO"
+run --yes; rc=$?
+if [ "$rc" -eq 0 ] && has t19 '^docker create .* -p 5432:5432/tcp ' && grep -q 'every network interface' "$work/out.txt" && grep -q -- '--db-loopback' "$work/out.txt"; then ok "--yes alone keeps an exposed port as it was (a second server may use it), warns and names --db-loopback"; else fail "--yes changed or hid the exposed port (exit $rc)" "$(grep '^docker create' "$work/t19/docker.log")"; fi
+new_box t20; export FAKE_PORTS="$EXPO"
+run --yes --db-loopback; rc=$?
+if [ "$rc" -eq 0 ] && has t20 '^docker create .* -p 127\.0\.0\.1:5432:5432/tcp ' && ! has t20 '^docker create .* -p 5432:5432' && grep -q 'now on this machine only' "$work/out.txt"; then ok "--db-loopback: the new container publishes 5432 on 127.0.0.1 only, and the output says so"; else fail "--db-loopback did not close the port (exit $rc)" "$(grep '^docker create' "$work/t20/docker.log")"; fi
+new_box t21; export FAKE_PORTS="0.0.0.0:5432:5432/tcp"
+run --yes --keep-db-port; rc=$?
+if [ "$rc" -eq 0 ] && has t21 '^docker create .* -p 0\.0\.0\.0:5432:5432/tcp ' && grep -q 'kept on purpose' "$work/out.txt"; then ok "--keep-db-port keeps the rule exactly as it was (two-server setup)"; else fail "--keep-db-port changed the rule (exit $rc)" "$(grep '^docker create' "$work/t21/docker.log")"; fi
+new_box t22; export FAKE_PORTS="$EXPO"
+bash "$UPDATE" < <(printf '\ny\n') > "$work/out.txt" 2>&1; rc=$?
+if [ "$rc" -eq 0 ] && has t22 '^docker create .* -p 127\.0\.0\.1:5432:5432/tcp '; then ok "interactive: Enter at the port question (default yes) closes the port"; else fail "interactive default did not close the port (exit $rc)" "$(grep '^docker create' "$work/t22/docker.log")"; fi
+new_box t23; export FAKE_PORTS="$EXPO"
+bash "$UPDATE" < <(printf 'n\ny\n') > "$work/out.txt" 2>&1; rc=$?
+if [ "$rc" -eq 0 ] && has t23 '^docker create .* -p 5432:5432/tcp '; then ok "interactive: answering n keeps the port (two-server setup)"; else fail "interactive n did not keep the port (exit $rc)" "$(grep '^docker create' "$work/t23/docker.log")"; fi
+new_box t24
+run --yes --db-loopback; rc=$?
+if [ "$rc" -eq 0 ] && ! grep -q 'every network interface' "$work/out.txt" && has t24 '^docker create .* -p 127\.0\.0\.1:5432:5432/tcp '; then ok "an install that already has 127.0.0.1:5432: no warning, no change"; else fail "a loopback install was warned or changed (exit $rc)" "$(grep '^docker create' "$work/t24/docker.log")"; fi
 
 [ "$fails" -eq 0 ] && echo "all database update checks passed" || echo "$fails database update check(s) failed"
 [ "$fails" -eq 0 ]

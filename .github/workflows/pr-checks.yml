@@ -166,6 +166,16 @@ jobs:
           persist-credentials: false
       - run: bash .github/ci/test_script_modes.sh
 
+  # Low-risk hardening: the health check is local by default and runs as nobody, private temp files, mail secrets, logrotate su, no password in the Docker log, no curl | bash (ops #2487).
+  hardening-file-modes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: bash .github/ci/test_hardening_file_modes.sh
+
   # The Docker install works for a normal user (sudo for ownership), keeps group 0 on the certs, prunes the health list and picks the ZIP's own bundle (ops #752).
   docker-non-root:
     runs-on: ubuntu-24.04
@@ -246,6 +256,26 @@ jobs:
           persist-credentials: false
       - run: bash .github/ci/test_tak_left_stopped_keystore.sh
 
+  # The certificate renewal job: its script is in /usr/local/sbin for root only, and the new keystore is written by the keystore's own account (ops #2486).
+  renewal-job-files:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: bash .github/ci/test_renewal_job_files.sh
+
+  # The renewal job the patch writes sends its alert only when the box has the mail command, and ends with status 0 on a good run without it (ops #2523).
+  renewal-job-no-mail:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: bash .github/ci/test_renewal_job_no_mail.sh
+
   # The Docker install sets an old tak/ folder (and tak-db-data) aside before it unzips, so a re-run starts clean and nothing is deleted (ops #1321).
   docker-set-aside:
     runs-on: ubuntu-24.04
@@ -276,6 +306,9 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -I .github/ci/test_workflow_pins.py
+      # The ship job selects the pull request strictly; the worker job checks who wrote the comment.
+      # Run locally: python3 -I .github/ci/test_claude_worker_workflow.py
+      - run: python3 -I .github/ci/test_claude_worker_workflow.py
 
   # The push trigger and the concurrency group stay as ops #1168 set them.
   # Run locally: python3 -I .github/ci/test_push_checks.py
@@ -301,7 +334,7 @@ jobs:
   # One stable name to require in branch protection. A failed or cancelled job fails it.
   checks-ok:
     if: always()
-    needs: [static, release-hygiene, docker-ports, docker-enrollment, docker-unattended, docker-install-gate, docker-engine, docker-enable-enrollment, docker-server-names, db-pgdg-repo, pgdg-key, caddy-key, script-modes, docker-non-root, docker-update-db, ca-key-modes, docker-ram-warning, docker-zip-path, docker-stop, docker-wal, tak-left-stopped, docker-set-aside, docker-app-dockerfile, workflow-pins, push-checks, install-rerun]
+    needs: [static, release-hygiene, docker-ports, docker-enrollment, docker-unattended, docker-install-gate, docker-engine, docker-enable-enrollment, docker-server-names, db-pgdg-repo, pgdg-key, caddy-key, script-modes, hardening-file-modes, docker-non-root, docker-update-db, ca-key-modes, docker-ram-warning, docker-zip-path, docker-stop, docker-wal, tak-left-stopped, renewal-job-files, renewal-job-no-mail, docker-set-aside, docker-app-dockerfile, workflow-pins, push-checks, install-rerun]
     runs-on: ubuntu-24.04
     steps:
       - env:

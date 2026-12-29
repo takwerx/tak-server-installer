@@ -2,6 +2,42 @@
 
 What changed for people running these scripts. Newest first.
 
+## v1.0.6 (Tue Dec 29, 2026)
+
+Certificate renewal, the health check and the Docker firewall are locked down more tightly, renewal no longer looks failed on a machine with no `mail` command, and the Docker install says at once when a ZIP cannot be built.
+
+### Changed (read this before you update)
+- **Health check on port 8080 (Hardening script):** it now answers on this machine only, unless you choose to open it. If an outside monitor such as UptimeRobot reads `http://<your server>:8080/health`, answer **y** at the new question when you run the Hardening script again (or set `TAK_HEALTH_PUBLIC=yes`). With any other answer the script closes port 8080 in `ufw` and the monitor reports your server as down. The check now runs as the account `nobody`, not as root.
+- **The certificate renewal script moved** from `/opt/tak/renew-letsencrypt.sh` to `/usr/local/sbin/takserver-renew-letsencrypt.sh`, where only root can change it. The timer keeps its name. To renew by hand: `sudo /usr/local/sbin/takserver-renew-letsencrypt.sh`. A server that is already installed moves when you run the patch below.
+- **The 5.7 hardened Docker ZIP (`takserver-docker-hardened-5.7-*`) is refused** before anything is unpacked. Its database image comes from Iron Bank, which no longer allows the download, so the install always stopped at the first build. Use the standard 5.7 ZIP, or a 5.8 or later hardened ZIP.
+
+### Fixed
+- Certificate renewal set up by `patches/fix-caddy-renewal.sh` on a machine with no `mail` command: a good renewal ended with `command not found` and looked failed. It now ends normally and writes one line in `/var/log/takserver-cert-renewal.log`.
+- Certificate renewal: the new keystore belongs to TAK Server's own account, with mode 600, from the start. Backups of the old renewal script go to `/var/backups/takserver-cert-renewal`, which only root can read.
+- Hardening script: the mail password file is never readable by other users, the Gmail app password does not show while you type it, and mail with no encryption needs a typed `YES`. Log rotation for `/opt/tak/logs` runs as TAK Server's account.
+- Docker install: the database password is no longer printed in the middle of the install log (it is shown once, in the summary at the end). When you start the installer with `sudo`, the certificate files belong to your own user.
+- `docker/tak-docker-enable-enrollment.sh --verify-user`: the login is no longer visible in the machine's process list.
+
+### Added
+- `sudo ./docker/tak-docker-firewall.sh check 8089 8443 8446` shows which Docker ports other machines can reach, over IPv4 and IPv6. It changes nothing. The installer runs it at the end.
+- The Docker firewall rules also cover IPv6 when Docker has its own IPv6 rules.
+- `docker/tak-docker-update-db.sh` finds an old install that has the database port (5432) open on every network interface, and asks to close it. `--db-loopback` closes it without the question. `--keep-db-port` keeps it open, for a two-server setup.
+
+### Installed before this version?
+Run `git pull` first. Then do the steps that fit your install. Each one is safe to run again.
+
+- **Certificate renewal (Caddy):** run the patch once. Your domain and alert emails are kept.
+  ```
+  sudo bash patches/fix-caddy-renewal.sh
+  ```
+  If you made your own systemd override with an `ExecStart=` line for `takserver-cert-renewal.service`, change the path there by hand.
+- **Hardening:** run the Hardening script again to get the health check, mail and log changes. Read the note about port 8080 above first.
+- **Docker firewall:** run `sudo ./docker/tak-docker-firewall.sh persist 8089 8443 8446`. Add any other port you opened on purpose.
+- **Docker database port:** run `./docker/tak-docker-update-db.sh`. It asks before it stops TAK Server, which is down for about 2 to 5 minutes. If the database is already up to date, it changes nothing: add `--force --db-loopback` to close an open port 5432.
+
+### Known limit
+- Docker containers do not start by themselves after a reboot or a Docker restart (same as before). Start them with `docker start takserver-db-<VERSION> takserver-<VERSION>`.
+
 ## v1.0.5 (Mon Nov 30, 2026)
 
 The Ubuntu install script no longer touches a TAK Server that is already installed, TAK Server is never left stopped by the certificate scripts, and the Docker install works again with an older TAK Server 5.8 ZIP.
