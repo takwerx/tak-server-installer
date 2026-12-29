@@ -47,7 +47,7 @@ case "$1" in
   ps) printf '%s\n' $FAKE_NAMES ;;
   inspect)
     case "$*" in
-      *State.Running*) echo true ;;
+      *State.Running*) case "$*" in *pre-pgupdate*|*75-new) echo "${FAKE_KEPT_RUNNING:-false}" ;; *) echo true ;; esac ;;
       *compose.project*) echo "${FAKE_COMPOSE:-}" ;;
       *'"/opt/tak"'*) echo "$FAKE_TAK" ;;
       *'{{.Destination}}'*) echo /opt/tak; [ -n "${FAKE_NO_DATA_MOUNT:-}" ] || echo /var/lib/postgresql/data ;;
@@ -82,6 +82,7 @@ case "$1" in
     esac ;;
   build) [ -z "${FAKE_BUILD_FAIL:-}" ] || exit 1 ;;
   stop) [ -z "${FAKE_STOP_FAIL:-}" ] || exit 1 ;;
+  update) case "$*" in *pre-pgupdate*) [ -z "${FAKE_UPDATE_FAIL:-}" ] || exit 1 ;; esac ;;
   create) touch "$S/newdb" ;;
   rm) case "$*" in *takserver-db-5.8-RELEASE-75) rm -f "$S/newdb" ;; esac ;;
 esac
@@ -104,6 +105,7 @@ EOF
   export FAKE_STATE FAKE_TAK FAKE_LOG FAKE_NAMES UPDATE_POLL_SECONDS=0
   unset FAKE_COMPOSE FAKE_NO_DATA_MOUNT FAKE_RESTART FAKE_CUR FAKE_IMG_NEW FAKE_RUN_NEW FAKE_TABLES FAKE_TABLES_NEW FAKE_COUNT FAKE_COUNT_NEW
   unset FAKE_NEWDB_DEAD FAKE_TAK_CONN FAKE_DUMP_BAD FAKE_BUILD_FAIL FAKE_STOP_FAIL FAKE_UID_NEW FAKE_PORTS
+  unset FAKE_KEPT_RUNNING FAKE_UPDATE_FAIL
 }
 at() { grep -n -m1 -E -- "$2" "$work/$1/docker.log" | cut -d: -f1; }   # line of the first call matching $2 (empty if none)
 has() { grep -qE -- "$2" "$work/$1/docker.log"; }
@@ -201,15 +203,61 @@ run --yes
 if has t18 '^docker create .* --restart unless-stopped '; then ok "the old container's restart policy is carried over"; else fail "the restart policy was dropped" "$(grep '^docker create' "$work/t18/docker.log")"; fi
 
 # the old container had a policy: the new one keeps it and TAK Server is not changed (nothing to update)
-if ! has t18 '^docker update'; then ok "a policy that is already set is not changed on TAK Server"; else fail "docker update ran although the policy was set" "$(grep '^docker update' "$work/t18/docker.log")"; fi
+if ! has t18 '^docker update .* takserver-5\.8-RELEASE-75$'; then ok "a policy that is already set is not changed on TAK Server"; else fail "docker update ran although the policy was set" "$(grep '^docker update' "$work/t18/docker.log")"; fi
 new_box t18b; export FAKE_RESTART=always
 run --yes
-if has t18b '^docker create .* --restart always ' && ! has t18b '^docker create .* --restart unless-stopped' && ! has t18b '^docker update'; then ok "a policy the user set (always) is kept, not replaced"; else fail "the user's own policy was changed" "$(grep -E '^docker (create|update)' "$work/t18b/docker.log")"; fi
+if has t18b '^docker create .* --restart always ' && ! has t18b '^docker create .* --restart unless-stopped' && ! has t18b '^docker update .* takserver-5\.8-RELEASE-75$'; then ok "a policy the user set (always) is kept, not replaced"; else fail "the user's own policy was changed" "$(grep -E '^docker (create|update)' "$work/t18b/docker.log")"; fi
 
 # --- 5b. ops #2549: an install with no restart policy (v1.0.6 and earlier) gets unless-stopped on the new database container and on TAK Server
 new_box t18c
 run --yes
 if has t18c '^docker create .* --restart unless-stopped ' && has t18c '^docker update --restart unless-stopped takserver-5\.8-RELEASE-75$'; then ok "no policy before: the new database container and TAK Server get unless-stopped"; else fail "an install with no restart policy did not get one" "$(grep -E '^docker (create|update)' "$work/t18c/docker.log")"; fi
+
+# --- 5c. ops #2956: the kept old container uses the same data folder as the new one. With restart policy "always" Docker starts it again at
+# boot, so two PostgreSQL servers (four after the next update) run on one data folder.
+OLDRE='takserver-db-5\.8-RELEASE-75-pre-pgupdate-[0-9-]+'
+new_box t25; export FAKE_RESTART=always
+run --yes; rc=$?
+off=$(at t25 "^docker update --restart no $OLDRE\$"); st=$(at t25 '^docker start takserver-db-5\.8-RELEASE-75$')
+if [ "$rc" -eq 0 ] && [ -n "$off" ] && [ -n "$st" ] && [ "$off" -lt "$st" ]; then
+  ok "the kept old container gets restart policy 'no' before the new database starts"
+else fail "the kept old container keeps 'always': Docker starts it next to the new one after a reboot (exit $rc)" "$(grep -E '^docker (update|rename|start)' "$work/t25/docker.log")"; fi
+if ! has t25 '^docker update --restart no takserver-db-5\.8-RELEASE-75$'; then ok "the live database container never gets 'no' in a good update"; else fail "the live database container was set to 'no'"; fi
+back=$(grep 'To go back to the old build now:' "$work/out.txt")
+if echo "$back" | grep -qE 'docker update --restart no takserver-db-5\.8-RELEASE-75 && docker rename .* && docker update --restart always takserver-db-5\.8-RELEASE-75 && docker start '; then
+  ok "the manual go-back command turns off the new container's policy and gives the old one its policy again"
+else fail "the manual go-back command does not move the restart policy" "$back"; fi
+
+for policy in always unless-stopped on-failure:3 no; do
+  new_box "t26-$policy"; export FAKE_RESTART="$policy" FAKE_NEWDB_DEAD=1
+  run --yes; rc=$?
+  on=$(at "t26-$policy" "^docker update --restart $policy takserver-db-5\\.8-RELEASE-75\$")
+  again=$(grep -n -E '^docker start takserver-db-5\.8-RELEASE-75$' "$work/t26-$policy/docker.log" | tail -n 1 | cut -d: -f1)
+  if [ "$rc" -ne 0 ] && rolled_back "t26-$policy" && [ -n "$on" ] && [ "$on" -lt "$again" ]; then
+    ok "rollback gives the old database container its restart policy again ($policy)"
+  else fail "rollback left the old database with another restart policy than $policy: it would not start as before after a reboot (exit $rc)" "$(grep -E '^docker (update|rename|start)' "$work/t26-$policy/docker.log")"; fi
+done
+
+new_box t27; export FAKE_RESTART=always FAKE_UPDATE_FAIL=1
+run --yes; rc=$?
+if [ "$rc" -ne 0 ] && ! has t27 '^docker create' && has t27 "^docker rename $OLDRE takserver-db-5\\.8-RELEASE-75\$" && has t27 '^docker start takserver-db-5\.8-RELEASE-75$'; then
+  ok "if Docker cannot turn off the old container's policy, the old database is put back and no second one is made"
+else fail "a failed 'docker update' was ignored (exit $rc)" "$(grep -E '^docker (update|rename|create|start)' "$work/t27/docker.log")"; fi
+
+# containers that an older copy of this script kept still carry the policy; also on the "Already up to date" run
+KEPT="takserver-db-5.8-RELEASE-75-pre-pgupdate-20261101-120000 takserver-db-5.8-RELEASE-75-new"
+new_box t28; export FAKE_RESTART=always FAKE_IMG_NEW=15.19; FAKE_NAMES="$FAKE_NAMES $KEPT"
+run --yes; rc=$?
+if [ "$rc" -eq 0 ] && has t28 '^docker update --restart no takserver-db-5\.8-RELEASE-75-pre-pgupdate-20261101-120000$' && has t28 '^docker update --restart no takserver-db-5\.8-RELEASE-75-new$' \
+  && ! has t28 '^docker update --restart no takserver-db-5\.8-RELEASE-75$' && ! touched t28; then
+  ok "containers kept by an earlier run get 'no', the live one is not changed"
+else fail "containers kept by an earlier run keep their restart policy (exit $rc)" "$(grep -E '^docker update' "$work/t28/docker.log")"; fi
+new_box t29; export FAKE_RESTART=always FAKE_KEPT_RUNNING=true; FAKE_NAMES="$FAKE_NAMES $KEPT"
+run --yes; rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'same data' "$work/out.txt" && grep -q 'docker stop takserver-db-5.8-RELEASE-75-pre-pgupdate-20261101-120000' "$work/out.txt" \
+  && ! has t29 '^docker build' && ! touched t29; then
+  ok "a kept container that runs next to the database: said, with the commands, and nothing is swapped"
+else fail "a second database server on the same data was not reported (exit $rc)" "$(tail -n 6 "$work/out.txt")"; fi
 
 # --- 6. ops #2487: an install made before the loopback default publishes 5432 on every interface. The update offers to close it.
 # the two functions alone (cut out of the script, so a copy that drifts cannot hide a bug)

@@ -536,10 +536,12 @@ What it does:
 1. Rebuilds the database image from the bundle you installed with (`--pull --no-cache`, so it takes the newest base image and PostgreSQL packages). TAK Server keeps running during the build, which takes a few minutes.
 2. Compares versions. If the rebuilt image has the same PostgreSQL as the running database it says `Already up to date` and changes nothing. PostgreSQL publishes new minor versions often: run the script now and then, and after each release.
 3. Writes a full backup (`tak-db-backup-<version>-<date>.sql`, readable by its owner only) next to the `tak` folder.
-4. Stops TAK Server and the database, keeps the old database container and image under new names, and starts a new database container from the new image on the same data (the same mounted folder, network and port 5432; see "Database port (5432)" below for installs that publish it on every interface). TAK Server is down for about 2 to 5 minutes. Clients reconnect on their own.
+4. Stops TAK Server and the database, keeps the old database container (with its restart policy set to `no`, so it does not start after a reboot) and image under new names, and starts a new database container from the new image on the same data (the same mounted folder, network and port 5432; see "Database port (5432)" below for installs that publish it on every interface). TAK Server is down for about 2 to 5 minutes. Clients reconnect on their own.
 5. Checks that the database reports the new version, has the same tables and at least the same rows, and that TAK Server holds a connection to it. If any check fails it puts the old container and image back and starts them.
 
 It asks once before stopping TAK Server; `--yes` skips the question and `--force` swaps even when the version is the same. When you are sure all is well (a few days), free the space with the two commands it prints (`docker rm ...` and `docker rmi ...`). The data is not copied: the new container uses the same data folder, and a PostgreSQL minor version reads the same data as the one before.
+
+**If you updated with an older copy of this script** and your database container had the restart policy `always`, the kept old container can start again after a reboot, on the same data as the new one. Run the new script once: it sets the restart policy of kept containers to `no`, also when the database is already up to date. If one of them is running, the script stops there and prints the commands to run.
 
 It changes nothing, and says so, when:
 

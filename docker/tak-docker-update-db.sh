@@ -12,8 +12,8 @@
 #      temporary name. Nothing on the running install changes during the build (it takes a few minutes).
 #   2. stops there if the new image has the same PostgreSQL version as the running database ("Already up to date"), unless --force.
 #   3. writes a full backup (pg_dumpall) next to the tak folder and notes the table counts.
-#   4. stops TAK Server and the database (a couple of minutes without service), keeps the old database container and image under new
-#      names, starts a database container from the new image on the same data, and starts TAK Server again.
+#   4. stops TAK Server and the database (a couple of minutes without service), keeps the old database container (restart policy "no")
+#      and image under new names, starts a database container from the new image on the same data, and starts TAK Server again.
 #   5. checks that the database runs the new version, has the same tables and rows, and that TAK Server is connected to it.
 #      If any of that fails, it puts the old container and image back and starts them, then tells you.
 #
@@ -204,13 +204,15 @@ stop_db() {
     $DOCKER stop -t 15 "$1" > /dev/null
 }
 
-# Puts the old database container and image back and starts both containers. Arguments: DB TAK OLD_CONTAINER IMAGE_TAG OLD_IMAGE_TAG.
+# Puts the old database container and image back and starts both containers.
+# Arguments: DB TAK OLD_CONTAINER IMAGE_TAG OLD_IMAGE_TAG OLD_RESTART_POLICY.
 roll_back() {
-    local db="$1" tak="$2" old="$3" tag="$4" oldtag="$5"
+    local db="$1" tak="$2" old="$3" tag="$4" oldtag="$5" policy="$6"
     warn "Putting the old database back."
     $DOCKER rmi "${tag}-new" > /dev/null 2>&1 || true
     $DOCKER rm -f "$db" > /dev/null 2>&1 || true
-    $DOCKER rename "$old" "$db" || { err "Could not rename $old back to $db. Do it by hand: docker rename $old $db"; return 1; }
+    $DOCKER rename "$old" "$db" || { err "Could not rename $old back to $db. Do it by hand: docker rename $old $db && docker update --restart $policy $db"; return 1; }
+    $DOCKER update --restart "$policy" "$db" > /dev/null 2>&1 || warn "Could not set the restart policy of $db. Do it by hand: docker update --restart $policy $db"
     $DOCKER tag "$oldtag" "$tag" && $DOCKER rmi "$oldtag" > /dev/null 2>&1
     $DOCKER start "$db" > /dev/null || { err "The old database container did not start: docker logs $db"; return 1; }
     if wait_for_db "$db" 180; then
@@ -297,6 +299,26 @@ main() {
         return 1
     fi
 
+    # --- containers that an earlier run kept (or a manual "go back" renamed) use the same data folder as $DB: none may start at boot
+    local kept running=""
+    for kept in $($DOCKER ps -a --format '{{.Names}}' | grep -E "^${DB}-(pre-pgupdate-[0-9-]+|new)\$" || true); do
+        case "$($DOCKER inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$kept" 2>/dev/null)" in
+            ''|no) ;;
+            *) if $DOCKER update --restart no "$kept" > /dev/null 2>&1; then
+                   log "Restart policy of the kept container $kept is now 'no'"
+               else
+                   warn "Could not turn off the restart policy of $kept. Do it by hand: docker update --restart no $kept"
+               fi ;;
+        esac
+        [ "$($DOCKER inspect -f '{{.State.Running}}' "$kept" 2>/dev/null)" != "true" ] || running="$running $kept"
+    done
+    if [ -n "$running" ]; then
+        err "A second database server runs on the same data as $DB:$running"
+        echo "  This can damage the data. Stop it, restart the real one, then run this again:" >&2
+        echo "  docker stop$running && docker restart $DB $TAK" >&2
+        return 1
+    fi
+
     # --- the bundle folder: the folder mounted at /opt/tak sits inside it, next to docker/ with the Dockerfiles
     local TAK_DIR BUNDLE_DIR
     TAK_DIR=$($DOCKER inspect -f '{{range .Mounts}}{{if eq .Destination "/opt/tak"}}{{.Source}}{{end}}{{end}}' "$DB")
@@ -365,7 +387,7 @@ main() {
     log "PostgreSQL in the new image: ${NEW_VER}"
     if [ "$FORCE" != true ]; then
         if [ "$NEW_VER" = "$CUR_VER" ]; then
-            log "Already up to date: the install runs ${CUR_VER} and a rebuilt image carries the same version. Nothing was changed."
+            log "Already up to date: the install runs ${CUR_VER} and a rebuilt image carries the same version. The database was not changed."
             echo "  PostgreSQL publishes new minor versions often; if you expected a newer one, the base image or repository"
             echo "  has not published it yet. Run this again later. (--force swaps anyway.)"
             $DOCKER rmi "$NEWTAG" > /dev/null 2>&1 || true
@@ -388,10 +410,12 @@ main() {
     fi
 
     # --- 2. what the old container looked like, so the new one matches it
-    local NET PORTS RESTART
+    local NET PORTS RESTART OLD_RESTART
     NET=$($DOCKER inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}' "$DB" | head -1)
     PORTS=$($DOCKER inspect -f '{{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{.HostIp}}:{{.HostPort}}:{{$p}}{{"\n"}}{{end}}{{end}}' "$DB" | grep . || true)
-    RESTART=$($DOCKER inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$DB")
+    # with the retry count of "on-failure:N", so a rollback gives back exactly what was there
+    RESTART=$($DOCKER inspect -f '{{.HostConfig.RestartPolicy.Name}}{{if .HostConfig.RestartPolicy.MaximumRetryCount}}:{{.HostConfig.RestartPolicy.MaximumRetryCount}}{{end}}' "$DB")
+    OLD_RESTART=${RESTART:-no}
     if [ -z "$NET" ]; then
         err "Could not read the Docker network of $DB. Nothing was changed."
         return 1
@@ -462,9 +486,15 @@ main() {
         $DOCKER start "$TAK" > /dev/null 2>&1 || true
         return 1
     fi
+    # The kept container shares the data folder. With "always" Docker starts it at the next boot, next to the new one.
+    if ! $DOCKER update --restart no "$OLD" > /dev/null; then
+        err "Could not turn off the restart policy of the old database container."
+        roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG" "$OLD_RESTART"
+        return 1
+    fi
     if ! $DOCKER tag "$NEWTAG" "$TAG"; then
         err "Could not tag the new image."
-        roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG"
+        roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG" "$OLD_RESTART"
         return 1
     fi
     local RUN_ARGS=(-it --volumes-from "$OLD" --network "$NET" --network-alias tak-database --name "$DB")
@@ -476,14 +506,14 @@ main() {
     RUN_ARGS+=(--restart "$RESTART")
     if ! $DOCKER create "${RUN_ARGS[@]}" "$TAG" > /dev/null; then
         err "Could not create the new database container."
-        roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG"
+        roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG" "$OLD_RESTART"
         return 1
     fi
     log "Starting the database on PostgreSQL ${NEW_VER} ..."
     if ! $DOCKER start "$DB" > /dev/null || ! wait_for_db "$DB" 180; then
         err "The new database did not come up. Last lines of its log:"
         $DOCKER logs --tail 15 "$DB" >&2 || true
-        roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG"
+        roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG" "$OLD_RESTART"
         return 1
     fi
 
@@ -494,13 +524,13 @@ main() {
     AFTER_COUNT=$(cot_count "$DB")
     if [ "$RUN_VER" != "$NEW_VER" ]; then
         err "The new database reports PostgreSQL '${RUN_VER}', not ${NEW_VER}."
-        roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG"
+        roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG" "$OLD_RESTART"
         return 1
     fi
     # Rows may only be the same or more (a client could have written between the backup and the stop).
     if [ "$AFTER" != "$BEFORE" ] || { [[ "$BEFORE_COUNT" =~ ^[0-9]+$ ]] && { ! [[ "$AFTER_COUNT" =~ ^[0-9]+$ ]] || [ "$AFTER_COUNT" -lt "$BEFORE_COUNT" ]; }; }; then
         err "The data does not match. Before: ${BEFORE} tables, ${BEFORE_COUNT:-?} rows in cot_router. After: ${AFTER:-?} tables, ${AFTER_COUNT:-?} rows."
-        roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG"
+        roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG" "$OLD_RESTART"
         return 1
     fi
     log "After:  ${AFTER} tables, ${AFTER_COUNT:-no} rows in cot_router; PostgreSQL ${RUN_VER}"
@@ -510,7 +540,7 @@ main() {
         err "TAK Server did not connect to the new database within 5 minutes. Look at: docker logs $TAK"
         $DOCKER stop -t 60 "$TAK" > /dev/null 2>&1 || true
         stop_db "$DB" "$DATA_DIR" || true
-        roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG"
+        roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG" "$OLD_RESTART"
         return 1
     fi
     case "$($DOCKER inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$TAK" 2>/dev/null)" in
@@ -527,7 +557,7 @@ main() {
     echo "  Old container kept: $OLD (stopped)"
     echo "  Old image kept:     $OLDTAG"
     echo "  When you are happy (a few days), free the space:  docker rm $OLD && docker rmi $OLDTAG"
-    echo "  To go back to the old build now:  docker stop $TAK $DB && docker rename $DB ${DB}-new && docker rename $OLD $DB && docker start $DB $TAK"
+    echo "  To go back to the old build now:  docker stop $TAK $DB && docker update --restart no $DB && docker rename $DB ${DB}-new && docker rename $OLD $DB && docker update --restart $RESTART $DB && docker start $DB $TAK"
     return 0
 }
 
