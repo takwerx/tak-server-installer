@@ -4,19 +4,18 @@ What changed for people running these scripts. Newest first.
 
 ## v1.0.6 (Tue Dec 29, 2026)
 
-Certificate renewal, the health check and the Docker firewall are locked down more tightly, renewal no longer looks failed on a machine with no `mail` command, and the Docker install says at once when a ZIP cannot be built.
+This version hardens the installer and the certificate renewal job, renewal no longer looks failed on a machine with no `mail` command, and the Docker install says at once when a ZIP cannot be built.
 
 ### Changed (read this before you update)
-- **Health check on port 8080 (Hardening script):** it now answers on this machine only, unless you choose to open it. If an outside monitor such as UptimeRobot reads `http://<your server>:8080/health`, answer **y** at the new question when you run the Hardening script again (or set `TAK_HEALTH_PUBLIC=yes`). With any other answer the script closes port 8080 in `ufw` and the monitor reports your server as down. The check now runs as the account `nobody`, not as root.
-- **The certificate renewal script moved** from `/opt/tak/renew-letsencrypt.sh` to `/usr/local/sbin/takserver-renew-letsencrypt.sh`, where only root can change it. The timer keeps its name. To renew by hand: `sudo /usr/local/sbin/takserver-renew-letsencrypt.sh`. A server that is already installed moves when you run the patch below.
+- **Health check on port 8080 (Hardening script):** it now answers on this machine only, unless you choose to open it. If an outside monitor such as UptimeRobot reads `http://<your server>:8080/health`, answer **y** at the new question when you run the Hardening script again (or set `TAK_HEALTH_PUBLIC=yes`). With any other answer the script closes port 8080 in `ufw` and the monitor reports your server as down.
+- **The certificate renewal script moved** from `/opt/tak/renew-letsencrypt.sh` to `/usr/local/sbin/takserver-renew-letsencrypt.sh`. The timer keeps its name. To renew by hand: `sudo /usr/local/sbin/takserver-renew-letsencrypt.sh`. A server that is already installed moves when you run the patch below.
 - **The 5.7 hardened Docker ZIP (`takserver-docker-hardened-5.7-*`) is refused** before anything is unpacked. Its database image comes from Iron Bank, which no longer allows the download, so the install always stopped at the first build. Use the standard 5.7 ZIP, or a 5.8 or later hardened ZIP.
 
 ### Fixed
 - Certificate renewal set up by `patches/fix-caddy-renewal.sh` on a machine with no `mail` command: a good renewal ended with `command not found` and looked failed. It now ends normally and writes one line in `/var/log/takserver-cert-renewal.log`.
-- Certificate renewal: the new keystore belongs to TAK Server's own account, with mode 600, from the start. Backups of the old renewal script go to `/var/backups/takserver-cert-renewal`, which only root can read.
-- Hardening script: the mail password file is never readable by other users, the Gmail app password does not show while you type it, and mail with no encryption needs a typed `YES`. Log rotation for `/opt/tak/logs` runs as TAK Server's account.
-- Docker install: the database password is no longer printed in the middle of the install log (it is shown once, in the summary at the end). When you start the installer with `sudo`, the certificate files belong to your own user.
-- `docker/tak-docker-enable-enrollment.sh --verify-user`: the login is no longer visible in the machine's process list.
+- Certificate renewal job: tighter file handling and ownership. Backups of the old renewal script go to `/var/backups/takserver-cert-renewal`.
+- Installer hardening: file modes, temporary files and port defaults. In the Hardening script, the Gmail app password does not show while you type it, and mail with no encryption needs a typed `YES`.
+- Docker install: the database password is shown once, in the summary at the end. When you start the installer with `sudo`, the certificate files belong to your own user.
 
 ### Added
 - `sudo ./docker/tak-docker-firewall.sh check 8089 8443 8446` shows which Docker ports other machines can reach, over IPv4 and IPv6. It changes nothing. The installer runs it at the end.
