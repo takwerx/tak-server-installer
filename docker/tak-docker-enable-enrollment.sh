@@ -16,7 +16,7 @@
 #      CoreConfig.xml back and restarts again (with --verify-user, an HTTP 401 is not a reason to undo: it means the user name or
 #      password is wrong, so the change stays and the script says to check them)
 #
-# It also brings an old install in line with the current installer in three more ways (they run even when enrollment is already on, and are safe to repeat):
+# It also brings an old install in line with the current installer in four more ways (they run even when enrollment is already on, and are safe to repeat):
 #   - certs/files gets group 0 and group write, so "./makeCert.sh client NAME" run as the container's own user works (it fails on installs
 #     made before v1.0.2). The owner stays; keys keep their owner-only mode.
 #   - the 5.8 hardened health check lists a file the image does not ship, so docker ps shows both containers "(unhealthy)" while TAK
@@ -24,6 +24,9 @@
 #   - every keystore with a private key (the CA signing keystores, admin.p12, user.p12, takserver.jks, any client .p12) and the CA keys
 #     get group 0 and mode 640, so only their owner and group 0 read them (older installs leave them at mode 644). Truststores are not
 #     changed. No restart.
+#   - an install made before v1.0.7 has no restart policy, so both containers stay down after a reboot or a Docker restart (ops #2549).
+#     A container with no policy gets "unless-stopped" (a policy you set yourself, such as "always", is left alone). No restart. A
+#     container you stop on purpose (docker stop, tak-docker-stop.sh) stays down after a reboot.
 #
 # Run it on the machine that runs the containers, from a copy of this repo:   sudo ./docker/tak-docker-enable-enrollment.sh
 # (use sudo: an install made with sudo has a tak/ folder that belongs to root, and a normal user cannot change CoreConfig.xml there)
@@ -366,6 +369,20 @@ main() {
         fi
     done
     $pruned && echo "  The health check runs every 30 seconds: look at docker ps again in a minute or two."
+    # c. no restart policy: the containers stay down after a reboot or a Docker restart (ops #2549). Only a container with no policy is changed.
+    local c
+    for c in "$DB_CONTAINER" "$CONTAINER"; do
+        case "$($DOCKER inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$c" 2>/dev/null)" in
+            no|'')
+                if [ -n "$($DOCKER ps -a --format '{{.Names}}' --filter "name=^${c}$")" ]; then
+                    if $DOCKER update --restart unless-stopped "$c" > /dev/null 2>&1; then
+                        log "$c now starts by itself after a reboot or a Docker restart (restart policy unless-stopped)"
+                    else
+                        warn "Could not set a restart policy on $c. Set it by hand: docker update --restart unless-stopped $c"
+                    fi
+                fi ;;
+        esac
+    done
 
     # --- a new server certificate with the addresses ATAK users type (only when asked for with --server-name)
     if [ -n "$SERVER_NAMES" ]; then

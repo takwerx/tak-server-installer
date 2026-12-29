@@ -236,6 +236,9 @@ CERT_PASS="atakatak"                       # default TAK cert password
 INSTALL_DIR="${HOME}/tak-docker"           # working directory
 FEDERATION_PORTS=false                     # true = open the federation ports 8444, 9000, 9001 to the network (most servers never use them)
 PERSIST_DB=true                            # true = mount ${INSTALL_DIR}/tak-db-data (hardened images keep the DB there; standard images keep it inside the container)
+# Docker brings both containers back after a reboot or a Docker restart (ops #2549). "unless-stopped" still leaves them down after you stop
+# them on purpose (docker stop, tak-docker-stop.sh). "no" is the old behavior: start them by hand with docker start.
+RESTART_POLICY="unless-stopped"
 # Standard 5.6/5.7 bundles build the DB image FROM postgres:15.1 (Debian bullseye),
 # whose PostgreSQL apt repo is retired, so that build fails. The installer swaps
 # that base for this one (same PostgreSQL 15). Set to "" to build the bundle as-is.
@@ -946,6 +949,7 @@ if [ "$PERSIST_DB" = true ]; then
     fi
 
     $DOCKER run -d \
+        --restart "$RESTART_POLICY" \
         -v "${DB_DATA_DIR}":/var/lib/postgresql/data:z \
         -v "$(pwd)/tak":/opt/tak:z \
         -it \
@@ -956,6 +960,7 @@ if [ "$PERSIST_DB" = true ]; then
         takserver-db:"${VERSION}"
 else
     $DOCKER run -d \
+        --restart "$RESTART_POLICY" \
         -v "$(pwd)/tak":/opt/tak:z \
         -it \
         -p "$DB_PORT" \
@@ -1077,6 +1082,7 @@ else
     OPEN_PORTS=(8089 8443 8446)
 fi
 $DOCKER run -d \
+    --restart "$RESTART_POLICY" \
     -v "$(pwd)/tak":/opt/tak:z \
     -e ADMIN_CERT_NAME="$ADMIN_CERT" \
     -e ADMIN_CERT_PASS="$CERT_PASS" \

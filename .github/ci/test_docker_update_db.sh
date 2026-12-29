@@ -124,7 +124,7 @@ if [ -n "$st1" ] && [ -n "$pg1" ] && [ -n "$sd1" ] && [ "$st1" -lt "$pg1" ] && [
 else fail "no clean PostgreSQL shutdown before the container stop (TAK stop $st1, pg_ctl $pg1, container stop $sd1)"; fi
 if has t1 '^docker build --pull --no-cache -t takserver-db:5\.8-RELEASE-75-new -f docker/Dockerfile\.hardened-takserver-db\.patched \.$'; then ok "the image is built with --pull --no-cache from the patched copy, under a temporary tag"; else fail "wrong build command" "$(grep '^docker build' "$work/t1/docker.log")"; fi
 if grep -q 'PGDG repos on the EL major path' "$work/t1/bundle/docker/Dockerfile.hardened-takserver-db.patched" && ! grep -q 'PGDG repos' "$work/t1/bundle/docker/Dockerfile.hardened-takserver-db"; then ok "the PGDG patch is applied to a copy; the bundle's own Dockerfile is untouched"; else fail "patched copy missing or the original was changed"; fi
-if has t1 '^docker create -it --volumes-from takserver-db-5\.8-RELEASE-75-pre-pgupdate-[0-9-]+ --network takserver-5\.8-RELEASE-75 --network-alias tak-database --name takserver-db-5\.8-RELEASE-75 -p 127\.0\.0\.1:5432:5432/tcp takserver-db:5\.8-RELEASE-75$'; then
+if has t1 '^docker create -it --volumes-from takserver-db-5\.8-RELEASE-75-pre-pgupdate-[0-9-]+ --network takserver-5\.8-RELEASE-75 --network-alias tak-database --name takserver-db-5\.8-RELEASE-75 -p 127\.0\.0\.1:5432:5432/tcp --restart unless-stopped takserver-db:5\.8-RELEASE-75$'; then
   ok "the new container takes the old one's mounts (data and tak folder), network, alias and loopback-only port"
 else fail "the new container does not match the old one" "$(grep '^docker create' "$work/t1/docker.log")"; fi
 if ! has t1 '^docker rm ' && ! has t1 '^docker rmi .*pre-pgupdate' && ! has t1 '^docker volume'; then ok "the old container and image are kept (nothing removed, no volume touched)"; else fail "the swap removed something" "$(grep -E '^docker (rm|volume)' "$work/t1/docker.log")"; fi
@@ -199,6 +199,17 @@ if [ "$rc" -ne 0 ] && rolled_back t17 && grep -q 'did not connect' "$work/out.tx
 new_box t18; export FAKE_RESTART=unless-stopped
 run --yes
 if has t18 '^docker create .* --restart unless-stopped '; then ok "the old container's restart policy is carried over"; else fail "the restart policy was dropped" "$(grep '^docker create' "$work/t18/docker.log")"; fi
+
+# the old container had a policy: the new one keeps it and TAK Server is not changed (nothing to update)
+if ! has t18 '^docker update'; then ok "a policy that is already set is not changed on TAK Server"; else fail "docker update ran although the policy was set" "$(grep '^docker update' "$work/t18/docker.log")"; fi
+new_box t18b; export FAKE_RESTART=always
+run --yes
+if has t18b '^docker create .* --restart always ' && ! has t18b '^docker create .* --restart unless-stopped' && ! has t18b '^docker update'; then ok "a policy the user set (always) is kept, not replaced"; else fail "the user's own policy was changed" "$(grep -E '^docker (create|update)' "$work/t18b/docker.log")"; fi
+
+# --- 5b. ops #2549: an install with no restart policy (v1.0.6 and earlier) gets unless-stopped on the new database container and on TAK Server
+new_box t18c
+run --yes
+if has t18c '^docker create .* --restart unless-stopped ' && has t18c '^docker update --restart unless-stopped takserver-5\.8-RELEASE-75$'; then ok "no policy before: the new database container and TAK Server get unless-stopped"; else fail "an install with no restart policy did not get one" "$(grep -E '^docker (create|update)' "$work/t18c/docker.log")"; fi
 
 # --- 6. ops #2487: an install made before the loopback default publishes 5432 on every interface. The update offers to close it.
 # the two functions alone (cut out of the script, so a copy that drifts cannot hide a bug)

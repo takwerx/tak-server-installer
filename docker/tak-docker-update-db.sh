@@ -470,7 +470,10 @@ main() {
     local RUN_ARGS=(-it --volumes-from "$OLD" --network "$NET" --network-alias tak-database --name "$DB")
     local p
     while IFS= read -r p; do [ -n "$p" ] && RUN_ARGS+=(-p "${p#:}"); done <<< "$PORTS"
-    case "$RESTART" in ''|no) ;; *) RUN_ARGS+=(--restart "$RESTART") ;; esac
+    # Keep a policy the install has (compose installs: unless-stopped). An install made before ops #2549 has none: its containers stayed
+    # down after a reboot. The new container gets unless-stopped, and so does TAK Server below.
+    case "$RESTART" in ''|no) RESTART=unless-stopped ;; esac
+    RUN_ARGS+=(--restart "$RESTART")
     if ! $DOCKER create "${RUN_ARGS[@]}" "$TAG" > /dev/null; then
         err "Could not create the new database container."
         roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG"
@@ -510,6 +513,11 @@ main() {
         roll_back "$DB" "$TAK" "$OLD" "$TAG" "$OLDTAG"
         return 1
     fi
+    case "$($DOCKER inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$TAK" 2>/dev/null)" in
+        ''|no) $DOCKER update --restart unless-stopped "$TAK" > /dev/null 2>&1 \
+                   && log "TAK Server will now start by itself after a reboot (restart policy unless-stopped)" \
+                   || warn "Could not set a restart policy on $TAK. Set it by hand: docker update --restart unless-stopped $TAK" ;;
+    esac
 
     $DOCKER rmi "$NEWTAG" > /dev/null 2>&1 || true
     echo ""

@@ -81,10 +81,12 @@ case "$1" in
   ps) printf '%s\n' $FAKE_NAMES ;;
   inspect)
     case "$*" in
+      *RestartPolicy*) f="$FAKE_TAK/.policy-${*: -1}"; if [ -f "$f" ]; then cat "$f"; else echo "${FAKE_RESTART:-no}"; fi ;;   # the restart policy of a container (ops #2549)
       *State.Running*) echo true ;;
       *Mounts*) echo "$FAKE_TAK" ;;
     esac ;;
   restart) exit 0 ;;
+  update) [ "$2" = "--restart" ] && echo "$3" > "$FAKE_TAK/.policy-$4" ;;               # docker update --restart POLICY NAME: the policy stays set
   exec)
     shift; [ "$1" = "-u" ] && shift 2
     shift   # the container
@@ -120,7 +122,7 @@ new_box() {   # a fresh fake install in $work/$1
   FAKE_LOG="$work/$1/docker.log"; : > "$FAKE_LOG"
   FAKE_NAMES="takserver-db-5.8-RELEASE-75 takserver-5.8-RELEASE-75"
   export FAKE_TAK FAKE_LOG FAKE_NAMES ENROLL_POLL_SECONDS=0
-  unset FAKE_KEYTOOL_FAIL FAKE_MAKECERT_FAIL FAKE_CODE FAKE_CODE_USER TAK_VERIFY_USER TAK_VERIFY_PASSWORD FAKE_CERT_STATE FAKE_MISSING FAKE_KEYS_CLOSED
+  unset FAKE_RESTART FAKE_KEYTOOL_FAIL FAKE_MAKECERT_FAIL FAKE_CODE FAKE_CODE_USER TAK_VERIFY_USER TAK_VERIFY_PASSWORD FAKE_CERT_STATE FAKE_MISSING FAKE_KEYS_CLOSED
 }
 cnt() { grep -c -E -- "$2" "$work/$1/docker.log" || true; }
 run() { bash "$UPDATE" "$@" > "$work/out.txt" 2>&1; }
@@ -275,6 +277,22 @@ else
   chmod 755 "$work/t15/tak"; chmod 644 "$work/t15/tak/CoreConfig.xml"
   if [ "$rc" -eq 0 ] && grep -q 'already has a certificateSigning block' "$work/out.txt"; then ok "enrollment already on in a read-only tak folder: still exit 0, nothing to change"; else fail "an enrolled install in a read-only folder was refused (exit $rc)" "$(tail -n 4 "$work/out.txt")"; fi
 fi
+
+# --- 5. restart policy (ops #2549): an install made before v1.0.7 has none, so both containers stay down after a reboot
+new_box t20
+run --yes; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cnt t20 '^docker update --restart unless-stopped takserver-db-5\.8-RELEASE-75$')" -eq 1 ] && [ "$(cnt t20 '^docker update --restart unless-stopped takserver-5\.8-RELEASE-75$')" -eq 1 ]; then
+  ok "restart policy: a container with no policy gets unless-stopped (both containers, once each)"
+else
+  fail "restart policy: expected one docker update --restart unless-stopped for each container (exit $rc)" "$(grep -E 'update|inspect' "$work/t20/docker.log")"
+fi
+if ! grep -qE '^docker (restart takserver-db|stop|kill|rm)' "$work/t20/docker.log"; then ok "restart policy: the change needs no restart and stops nothing"; else fail "restart policy: the change stopped or restarted something" "$(cat "$work/t20/docker.log")"; fi
+: > "$work/t20/docker.log"
+run --yes; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cnt t20 '^docker update')" -eq 0 ]; then ok "restart policy: a second run (policy already set) changes nothing"; else fail "restart policy: a container that has a policy was updated again (exit $rc)" "$(grep update "$work/t20/docker.log")"; fi
+new_box t21; export FAKE_RESTART=always
+run --yes; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cnt t21 '^docker update')" -eq 0 ]; then ok "restart policy: a policy the user set (always) is left alone"; else fail "restart policy: a user's own policy was changed (exit $rc)" "$(grep update "$work/t21/docker.log")"; fi
 
 [ "$fails" -eq 0 ] && echo "all docker enable-enrollment checks passed" || echo "$fails docker enable-enrollment check(s) failed"
 [ "$fails" -eq 0 ]
