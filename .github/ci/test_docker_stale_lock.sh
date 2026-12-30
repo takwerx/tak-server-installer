@@ -71,13 +71,44 @@ if declare -F guard_stale_db_lock > /dev/null; then
     if [ "$rc" -eq 0 ] && cmp -s "$script" "$work/once.sh" && [ ! -s "$work/out.txt" ]; then ok "a second run changes nothing"; else fail "a second run changed the script or spoke (exit $rc)" "$(cat "$work/out.txt")"; fi
     guard_stale_db_lock "$work/none" > "$work/out.txt" 2>&1; rc=$?
     if [ "$rc" -eq 0 ] && grep -qF '[!]' "$work/out.txt"; then ok "no start-up script: a warning, not an error"; else fail "no start-up script: exit $rc" "$(cat "$work/out.txt")"; fi
+
+    # The hardened TAK Server health check holds a saved checksum of this script. An existing box has the old one.
+    hash_of() { sha256sum < "$1" | cut -d ' ' -f 1; }
+    saved() { sed -n '1s/ .*//p' "$1/health/takserver/critical_file_checksums.txt"; }
+    save() {   # $1 = tak/ folder, $2 = checksum: a list in the health check's format, with one unrelated line
+        printf '%s */opt/tak/db-utils/configureInDocker.sh\n%064d */opt/tak/other.sh\n' "$2" 0 > "$1/health/takserver/critical_file_checksums.txt"
+    }
+    new_checked_tak() {   # the script without a newline at the end, as TAK ships it, and its saved checksum
+        new_tak "$1"; mkdir -p "$1/health/takserver"
+        printf '%s' "$(cat "$1/db-utils/configureInDocker.sh")" > "$work/nonl.sh"
+        cat "$work/nonl.sh" > "$1/db-utils/configureInDocker.sh"
+        save "$1" "$(hash_of "$1/db-utils/configureInDocker.sh")"
+    }
+    new_checked_tak "$work/c1"; script="$work/c1/db-utils/configureInDocker.sh"; before=$(saved "$work/c1")
+    guard_stale_db_lock "$work/c1" > "$work/out.txt" 2>&1; rc=$?
+    { head -n 1 "$script"; tail -n +3 "$script"; } > "$work/plain.sh"
+    if [ "$rc" -eq 0 ] && [ "$(hash_of "$work/plain.sh")" = "$before" ]; then ok "the guard is the only byte change to the script"; else fail "the guard changed other bytes (exit $rc)" "$(cat "$work/out.txt")"; fi
+    if [ "$(saved "$work/c1")" = "$(hash_of "$script")" ] && grep -qF '/opt/tak/other.sh' "$work/c1/health/takserver/critical_file_checksums.txt"; then
+        ok "the saved checksum follows the guard, so TAK Server stays healthy"
+    else
+        fail "the saved checksum is stale: TAK Server shows unhealthy" "$(cat "$work/out.txt" "$work/c1/health/takserver/critical_file_checksums.txt")"
+    fi
+    save "$work/c1" "$before"
+    guard_stale_db_lock "$work/c1" > "$work/out.txt" 2>&1; rc=$?
+    if [ "$rc" -eq 0 ] && [ "$(saved "$work/c1")" = "$(hash_of "$script")" ]; then ok "a second run repairs a checksum left stale"; else fail "a second run left the checksum stale (exit $rc)" "$(cat "$work/out.txt")"; fi
+    new_checked_tak "$work/c2"; before=$(saved "$work/c2")
+    printf '\necho changed-by-someone\n' >> "$work/c2/db-utils/configureInDocker.sh"
+    guard_stale_db_lock "$work/c2" > "$work/out.txt" 2>&1; rc=$?
+    if [ "$rc" -eq 0 ] && [ "$(saved "$work/c2")" = "$before" ]; then ok "a script changed by someone else stays flagged"; else fail "the checksum of a changed script was accepted (exit $rc)" "$(cat "$work/out.txt")"; fi
+
     # An install made with sudo: tak/ belongs to root and the script runs as a normal user.
     if [ "$(id -u)" -ne 0 ] && sudo -n true 2>/dev/null; then
-        new_tak "$work/t2"; sudo chown -R 0:0 "$work/t2"
+        new_checked_tak "$work/t2"; sudo chown -R 0:0 "$work/t2"
         guard_stale_db_lock "$work/t2" > "$work/out.txt" 2>&1; rc=$?
         if [ "$rc" -eq 0 ] && grep -qF 'stale-db-lock' "$work/t2/db-utils/configureInDocker.sh" \
+            && [ "$(saved "$work/t2")" = "$(hash_of "$work/t2/db-utils/configureInDocker.sh")" ] \
             && [ "$(stat -c '%u:%g %a' "$work/t2/db-utils/configureInDocker.sh")" = "0:0 755" ]; then
-            ok "a root-owned tak/: the guard is added, owner, group and mode stay"
+            ok "a root-owned tak/: guard and checksum are written, owner, group and mode stay"
         else
             fail "a root-owned tak/: exit $rc" "$(cat "$work/out.txt"; ls -l "$work/t2/db-utils")"
         fi

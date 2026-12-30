@@ -105,22 +105,59 @@ guard_stale_db_lock() {
         warn "No $script: the guard against a stale PostgreSQL lock file was not added."
         return 0
     fi
-    grep -qF 'stale-db-lock' "$script" 2>/dev/null && return 0
+    if grep -qF 'stale-db-lock' "$script" 2>/dev/null; then
+        accept_guarded_script "$1" "$line"
+        return
+    fi
     # Written into the same file, so its owner, group and mode stay. sudo only when this user cannot write it.
     [ -w "$script" ] || run=as_root
+    # head and tail keep every other byte, also a missing newline at the end: the health check's checksum depends on it.
     if tmp=$(mktemp -d) && $run cat "$script" > "$tmp/old" \
-        && awk -v line="$line" 'NR == 1 && !/^#!/ { print line } { print } NR == 1 && /^#!/ { print line }' "$tmp/old" > "$tmp/new" \
+        && if head -n 1 "$tmp/old" | grep -q '^#!'; then
+               { head -n 1 "$tmp/old"; printf '%s\n' "$line"; tail -n +2 "$tmp/old"; } > "$tmp/new"
+           else
+               { printf '%s\n' "$line"; cat "$tmp/old"; } > "$tmp/new"
+           fi \
         && grep -qF 'stale-db-lock' "$tmp/new" && bash -n "$tmp/new"; then
         if $run tee "$script" < "$tmp/new" > /dev/null; then
             rm -rf "$tmp"
             log "Added the stale lock guard to $script (PostgreSQL starts again after a reboot)."
-            return 0
+            accept_guarded_script "$1" "$line"
+            return
         fi
         $run tee "$script" < "$tmp/old" > /dev/null
     fi
     rm -rf "$tmp"
     err "Could not add the stale lock guard to $script, so PostgreSQL may not start after a reboot. Run this script again with sudo."
     return 1
+}
+# The hardened TAK Server health check compares the script with a saved checksum, so a box that saved it before the guard shows
+# "unhealthy". Replace that checksum only if it is the checksum of this file without the guard line: any other change stays flagged.
+accept_guarded_script() {
+    local script="$1/db-utils/configureInDocker.sh" list tmp old new run entry='[ *]/opt/tak/db-utils/configureInDocker\.sh'
+    tmp=$(mktemp -d) || return 1
+    if [ "$(sed -n 2p "$script")" = "$2" ]; then
+        { head -n 1 "$script"; tail -n +3 "$script"; } > "$tmp/plain"
+    elif [ "$(sed -n 1p "$script")" = "$2" ]; then
+        tail -n +2 "$script" > "$tmp/plain"
+    else
+        rm -rf "$tmp"
+        return 0
+    fi
+    old=$(sha256sum < "$tmp/plain" | cut -d ' ' -f 1)
+    new=$(sha256sum < "$script" | cut -d ' ' -f 1)
+    for list in "$1"/health/*/critical_file_checksums.txt; do
+        grep -q "^$old $entry\$" "$list" 2>/dev/null || continue
+        run=""
+        [ -w "$list" ] || run=as_root
+        if ! { sed "s|^$old\( $entry\)\$|$new\1|" "$list" > "$tmp/list" && $run tee "$list" < "$tmp/list" > /dev/null; }; then
+            rm -rf "$tmp"
+            err "Could not update $list, so TAK Server may show unhealthy. Run this script again with sudo."
+            return 1
+        fi
+        log "Updated the saved checksum in $list."
+    done
+    rm -rf "$tmp"
 }
 # END stale_db_lock
 
