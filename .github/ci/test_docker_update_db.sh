@@ -47,11 +47,12 @@ case "$1" in
   ps) printf '%s\n' $FAKE_NAMES ;;
   inspect)
     case "$*" in
-      *State.Running*) case "$*" in *pre-pgupdate*|*75-new) echo "${FAKE_KEPT_RUNNING:-false}" ;; *) echo true ;; esac ;;
+      *State.Running*) case "$*" in *pre-pgupdate*|*75-new) echo "${FAKE_KEPT_RUNNING:-false}" ;; *takserver-db-*) echo "${FAKE_DB_UP:-true}" ;; *) echo true ;; esac ;;
+      *NetworkMode*) echo "${FAKE_NETMODE:-takserver-5.8-RELEASE-75}" ;;
       *compose.project*) echo "${FAKE_COMPOSE:-}" ;;
       *'"/opt/tak"'*) echo "$FAKE_TAK" ;;
       *'{{.Destination}}'*) echo /opt/tak; [ -n "${FAKE_NO_DATA_MOUNT:-}" ] || echo /var/lib/postgresql/data ;;
-      *Networks*) echo takserver-5.8-RELEASE-75 ;;
+      *Networks*) [ -n "${FAKE_NO_NETWORK:-}" ] || echo takserver-5.8-RELEASE-75 ;;
       *PortBindings*) printf '%b\n' "${FAKE_PORTS:-127.0.0.1:5432:5432/tcp}" ;;
       *RestartPolicy*) echo "${FAKE_RESTART:-no}" ;;
       *'{{.Image}}'*) echo sha256:old ;;
@@ -105,7 +106,7 @@ EOF
   export FAKE_STATE FAKE_TAK FAKE_LOG FAKE_NAMES UPDATE_POLL_SECONDS=0
   unset FAKE_COMPOSE FAKE_NO_DATA_MOUNT FAKE_RESTART FAKE_CUR FAKE_IMG_NEW FAKE_RUN_NEW FAKE_TABLES FAKE_TABLES_NEW FAKE_COUNT FAKE_COUNT_NEW
   unset FAKE_NEWDB_DEAD FAKE_TAK_CONN FAKE_DUMP_BAD FAKE_BUILD_FAIL FAKE_STOP_FAIL FAKE_UID_NEW FAKE_PORTS
-  unset FAKE_KEPT_RUNNING FAKE_UPDATE_FAIL
+  unset FAKE_KEPT_RUNNING FAKE_UPDATE_FAIL FAKE_DB_UP FAKE_NO_NETWORK FAKE_NETMODE
 }
 at() { grep -n -m1 -E -- "$2" "$work/$1/docker.log" | cut -d: -f1; }   # line of the first call matching $2 (empty if none)
 has() { grep -qE -- "$2" "$work/$1/docker.log"; }
@@ -258,6 +259,37 @@ if [ "$rc" -ne 0 ] && grep -q 'same data' "$work/out.txt" && grep -q 'docker sto
   && ! has t29 '^docker build' && ! touched t29; then
   ok "a kept container that runs next to the database: said, with the commands, and nothing is swapped"
 else fail "a second database server on the same data was not reported (exit $rc)" "$(tail -n 6 "$work/out.txt")"; fi
+
+# --- 5d. ops #3084: at boot a kept container took port 5432 first, the start of the real database failed, and Docker removed its
+# network. The printed commands must give it back, and must not say "docker start" while a kept container runs.
+CONNECT='docker network connect --alias tak-database takserver-5.8-RELEASE-75 takserver-db-5.8-RELEASE-75'
+OLDC='takserver-db-5.8-RELEASE-75-pre-pgupdate-20261101-120000'
+says() {   # box, description, exact command line that must be printed
+  if [ "$rc" -ne 0 ] && grep -qF -- "$3" "$work/out.txt" && ! has "$1" '^docker build' && ! touched "$1"; then ok "$2"
+  else fail "$2 (exit $rc)" "expected: $3" "$(tail -n 4 "$work/out.txt")"; fi
+}
+new_box t30; export FAKE_KEPT_RUNNING=true FAKE_NO_NETWORK=1; FAKE_NAMES="$FAKE_NAMES $OLDC"
+run --yes; rc=$?
+says t30 "kept container runs, database has no network: stop, connect, restart" "docker stop $OLDC && $CONNECT && docker restart takserver-db-5.8-RELEASE-75 takserver-5.8-RELEASE-75"
+new_box t31; export FAKE_KEPT_RUNNING=true FAKE_DB_UP=false FAKE_NO_NETWORK=1; FAKE_NAMES="$FAKE_NAMES $OLDC"
+run --yes; rc=$?
+says t31 "kept container runs, database is stopped: the same commands" "docker stop $OLDC && $CONNECT && docker restart takserver-db-5.8-RELEASE-75 takserver-5.8-RELEASE-75"
+if grep -q 'docker start takserver-db' "$work/out.txt"; then fail "it says 'docker start' the database while a kept container runs on its data"; else ok "no 'docker start' advice while a kept container runs"; fi
+new_box t32; export FAKE_KEPT_RUNNING=true FAKE_DB_UP=false; FAKE_NAMES="$FAKE_NAMES $OLDC"
+run --yes; rc=$?
+says t32 "kept container runs, database stopped with its network: no connect command" "docker stop $OLDC && docker restart takserver-db-5.8-RELEASE-75 takserver-5.8-RELEASE-75"
+new_box t33; export FAKE_NO_NETWORK=1
+run --yes; rc=$?
+says t33 "database runs without a network: said before the image build, with the commands" "$CONNECT && docker restart takserver-db-5.8-RELEASE-75 takserver-5.8-RELEASE-75"
+new_box t34; export FAKE_DB_UP=false FAKE_NO_NETWORK=1
+run --yes; rc=$?
+says t34 "database stopped without a network: connect, then start" "Start it first: $CONNECT && docker start takserver-db-5.8-RELEASE-75"
+new_box t35; export FAKE_DB_UP=false
+run --yes; rc=$?
+says t35 "database stopped with its network: start only" "Start it first: docker start takserver-db-5.8-RELEASE-75"
+new_box t36; export FAKE_NO_NETWORK=1 FAKE_NETMODE=bridge FAKE_DB_UP=false
+run --yes; rc=$?
+says t36 "database on the bridge network: no connect command (Docker refuses the alias there)" "Start it first: docker start takserver-db-5.8-RELEASE-75"
 
 # --- 6. ops #2487: an install made before the loopback default publishes 5432 on every interface. The update offers to close it.
 # the two functions alone (cut out of the script, so a copy that drifts cannot hide a bug)
