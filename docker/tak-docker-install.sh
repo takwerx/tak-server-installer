@@ -1328,11 +1328,42 @@ sleep 45
 #----------------------------------------------------------------------
 step "12: Create Admin User"
 
-$DOCKER exec "$TAK_CONTAINER" bash -c \
-    "cd /opt/tak/ && java -jar utils/UserManager.jar certmod -A certs/files/${ADMIN_CERT}.pem" \
-    2>/dev/null || warn "Admin user creation returned non-zero (may already exist)"
+# BEGIN promote_admin
+# Give the admin certificate the administrator role (ops #3085). `certmod -A` needs TAK Server's Ignite layer, and 45 s after the
+# start is not always enough (Ubuntu 22.04 ARM64, TAK Server 5.9: certmod failed, the old script threw the error away and still
+# printed "Admin certificate authorized"; the customer's admin certificate then got HTTP 403 on 8443 while clients still worked).
+# So: run certmod, then read UserAuthenticationFile.xml back for ROLE_ADMIN (bash only: the hardened image may have no grep), and
+# try again until both hold. Returns 1 and prints the last certmod output if it never works. Arguments: CONTAINER CERT_NAME.
+# TAK_ADMIN_TRIES and TAK_ADMIN_WAIT (seconds) are for tests. Needs $DOCKER, warn and err.
+promote_admin() {
+    local container="$1" cert="$2" tries="${TAK_ADMIN_TRIES:-20}" wait="${TAK_ADMIN_WAIT:-15}" i out="" rc=""
+    for ((i = 1; i <= tries; i++)); do
+        out=$($DOCKER exec "$container" bash -c \
+            "cd /opt/tak/ && java -jar utils/UserManager.jar certmod -A certs/files/${cert}.pem" 2>&1)
+        rc=$?
+        # shellcheck disable=SC2016 # single quotes on purpose: the container's bash reads the file, not this one
+        if $DOCKER exec "$container" bash -c '[[ "$(</opt/tak/UserAuthenticationFile.xml)" == *ROLE_ADMIN* ]]' > /dev/null 2>&1; then
+            [ "$rc" -eq 0 ] || warn "certmod answered non-zero, but the administrator role is in UserAuthenticationFile.xml (it was set before)"
+            return 0
+        fi
+        [ "$i" -lt "$tries" ] || break
+        warn "Admin role not set yet (try ${i} of ${tries}, TAK Server may still be starting). Trying again in ${wait}s..."
+        sleep "$wait"
+    done
+    err "The administrator role was not set for ${cert}.pem after ${tries} tries. Last certmod output (exit ${rc:-?}):"
+    printf '%s\n' "$out" | tail -n 8 >&2
+    return 1
+}
+# END promote_admin
 
-log "Admin certificate authorized"
+ADMIN_PROMOTED=false
+if promote_admin "$TAK_CONTAINER" "$ADMIN_CERT"; then
+    ADMIN_PROMOTED=true
+    log "Admin certificate authorized (ROLE_ADMIN is in UserAuthenticationFile.xml)"
+else
+    err "The ${ADMIN_CERT} certificate has no administrator role, so it cannot open the admin pages on 8443."
+    err "When TAK Server is up, run: docker exec ${TAK_CONTAINER} bash -c 'cd /opt/tak && java -jar utils/UserManager.jar certmod -A certs/files/${ADMIN_CERT}.pem'"
+fi
 
 #----------------------------------------------------------------------
 # 13. Fix File Permissions
@@ -1383,9 +1414,19 @@ $DOCKER exec "$TAK_CONTAINER" bash -c \
 # Summary
 #----------------------------------------------------------------------
 echo ""
-echo -e "${GRN}================================================${NC}"
-echo -e "${GRN}  TAK Server Installation Complete${NC}"
-echo -e "${GRN}================================================${NC}"
+if [ "$ADMIN_PROMOTED" = true ]; then
+    echo -e "${GRN}================================================${NC}"
+    echo -e "${GRN}  TAK Server Installation Complete${NC}"
+    echo -e "${GRN}================================================${NC}"
+else
+    # Not "Complete": the install works for clients, but the admin certificate cannot open the admin pages (ops #3085)
+    echo -e "${RED}================================================${NC}"
+    echo -e "${RED}  TAK Server installed, but the admin certificate${NC}"
+    echo -e "${RED}  has NO administrator role (see step 12 above)${NC}"
+    echo -e "${RED}================================================${NC}"
+    echo "  Clients and enrollment work. The admin pages on 8443 answer HTTP 403 until you run:"
+    echo "    docker exec ${TAK_CONTAINER} bash -c 'cd /opt/tak && java -jar utils/UserManager.jar certmod -A certs/files/${ADMIN_CERT}.pem'"
+fi
 echo ""
 echo -e "  Admin Web UI:  ${YEL}https://${SERVER_IP}:8443${NC}"
 echo -e "  Setup Wizard:  ${YEL}https://${SERVER_IP}:8443/setup/${NC}"
@@ -1443,3 +1484,6 @@ echo ""
 echo -e "  ${YEL}NOTE: The 'tak' directory is shared between host and containers.${NC}"
 echo -e "  ${YEL}You can edit CoreConfig.xml and view logs directly from the host.${NC}"
 echo ""
+
+# A missing administrator role is a failed install: the harness and any wrapper must see it (ops #3085)
+[ "$ADMIN_PROMOTED" = true ] || exit 1
