@@ -371,6 +371,13 @@ else fail "coreconfig: vbm as open and close tag" "rc $rc, blocks $(count '<cert
 sed 's|<vbm enabled="false" />|<certificateSigning  CA="TAKServer"><TAKServerCAConfig keystore="JKS" keystoreFile="certs/files/OLD-signing.jks"/></certificateSigning>\n<vbm enabled="false" />|' "$FIXTURE" > "$work/cunknown.xml"
 if configure_core_config "$work/cunknown.xml" X-CA; then fail "coreconfig: an unknown certificateSigning layout said it worked"; else ok "coreconfig: an unknown certificateSigning layout returns 1, so the script warns"; fi
 if grep -q 'if configure_core_config CoreConfig.xml' "$INSTALL"; then ok "install script: calls configure_core_config and checks the result"; else fail "install script: does not call configure_core_config"; fi
+# ops #3054: a running TAK Server writes its own copy of CoreConfig.xml over an edit, so the edit sits between a stop and a start
+l_cc=$(grep -n -m1 '^if configure_core_config CoreConfig\.xml ' "$INSTALL" | cut -d: -f1)
+before=$(head -n "${l_cc:-0}" "$INSTALL" | grep -E '^systemctl (start|stop|restart) takserver' | tail -n 1)
+after=$(tail -n "+${l_cc:-1}" "$INSTALL" | grep -m1 -E '^systemctl (start|stop|restart) takserver')
+if [ "$before|$after" = "systemctl stop takserver|systemctl start takserver" ]; then
+  ok "install script: CoreConfig.xml is changed only while TAK Server is stopped"
+else fail "install script: CoreConfig.xml is changed while TAK Server runs" "before the edit: $before; after it: $after"; fi
 
 # --- UFW: SSH on its real port --------------------------------------------------------------------------------------
 # shellcheck disable=SC1091

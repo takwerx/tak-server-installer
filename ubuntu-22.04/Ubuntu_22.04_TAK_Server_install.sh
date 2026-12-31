@@ -664,6 +664,15 @@ systemctl start takserver
 echo "Waiting for TAK Server to restart (90 seconds)..."
 sleep 90
 
+# Step 8 edits CoreConfig.xml only while TAK Server is stopped: a TAK Server that has just started writes its own copy of the
+# file over the edit, on a slow machine later than any fixed wait (ops #3054).
+echo ""
+echo "Stopping TAK Server to change CoreConfig.xml..."
+systemctl stop takserver
+sleep 10
+pkill -9 -f takserver 2>/dev/null || true
+sleep 5
+
 echo ""
 echo "=========================================="
 echo "Step 8: Configuring TAK Server"
@@ -721,11 +730,7 @@ else
 fi
 
 echo ""
-echo "Restarting TAK Server with new configuration..."
-systemctl stop takserver
-sleep 10
-pkill -9 -f takserver 2>/dev/null || true
-sleep 5
+echo "Starting TAK Server with new configuration..."
 systemctl start takserver
 
 echo ""
