@@ -351,10 +351,20 @@ jobs:
           persist-credentials: false
       - run: bash .github/ci/test_docker_stale_lock.sh
 
+  # Step 12 gives the admin certificate the administrator role, retries while TAK Server starts, and says so when it fails (ops #3085).
+  docker-admin-role:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: bash .github/ci/test_docker_admin_role.sh
+
   # One stable name to require in branch protection. A failed or cancelled job fails it.
   checks-ok:
     if: always()
-    needs: [static, release-hygiene, docker-ports, docker-enrollment, docker-unattended, docker-install-gate, docker-engine, docker-enable-enrollment, docker-server-names, db-pgdg-repo, pgdg-key, caddy-key, script-modes, hardening-file-modes, docker-non-root, docker-update-db, ca-key-modes, docker-ram-warning, docker-zip-path, docker-stop, docker-restart-policy, docker-wal, tak-left-stopped, renewal-job-files, renewal-job-no-mail, docker-set-aside, docker-app-dockerfile, workflow-pins, push-checks, install-rerun, docker-stale-lock]
+    needs: [static, release-hygiene, docker-ports, docker-enrollment, docker-unattended, docker-install-gate, docker-engine, docker-enable-enrollment, docker-server-names, db-pgdg-repo, pgdg-key, caddy-key, script-modes, hardening-file-modes, docker-non-root, docker-update-db, ca-key-modes, docker-ram-warning, docker-zip-path, docker-stop, docker-restart-policy, docker-wal, tak-left-stopped, renewal-job-files, renewal-job-no-mail, docker-set-aside, docker-app-dockerfile, workflow-pins, push-checks, install-rerun, docker-stale-lock, docker-admin-role]
     runs-on: ubuntu-24.04
     steps:
       - env:
