@@ -1305,16 +1305,20 @@ log "Generating admin certificate: ${ADMIN_CERT}"
 $DOCKER exec $EXEC_TTY "$TAK_CONTAINER" bash -c \
     "cd /opt/tak/certs && ./makeCert.sh client ${ADMIN_CERT}"
 
+# Edit CoreConfig.xml only while TAK Server is stopped: a running TAK Server writes its own copy of the file over an edit made
+# during its first start, and 8446 then answers HTTP 500 (ops #3054).
+log "Stopping TAK Server to change CoreConfig.xml..."
+$DOCKER stop "$TAK_CONTAINER" > /dev/null
 log "Enabling certificate enrollment on 8446"
-enable_enrollment tak/CoreConfig.xml "$INTERMEDIATE_CA_NAME" "$ORGANIZATION" "$ORGANIZATIONAL_UNIT" || exit 1
+enable_enrollment tak/CoreConfig.xml "$INTERMEDIATE_CA_NAME" "$ORGANIZATION" "$ORGANIZATIONAL_UNIT" || { $DOCKER start "$TAK_CONTAINER" > /dev/null; exit 1; }
 
-# Restart the whole container, not `configureInDocker.sh` inside it (ops #703). That script stops the running TAK processes with
+# Start the whole container, do not run `configureInDocker.sh` inside it (ops #703). That script stops the running TAK processes with
 # `ps | grep | kill`, and the 5.8 hardened image has no `ps`, so it killed nothing and started a second full set of Java processes
 # beside the first. The first set (started before any certificate existed) kept the old CoreConfig.xml and the old truststore, so
 # 8446 answered HTTP 500 on some runs and 8089 refused the certificates TAK signs on others. The container's own start command
 # (configureInDocker.sh init) starts one clean set that reads the new files.
-log "Restarting TAK Server to load certificates..."
-$DOCKER restart "$TAK_CONTAINER" > /dev/null
+log "Starting TAK Server with the certificates..."
+$DOCKER start "$TAK_CONTAINER" > /dev/null
 
 log "Waiting 45s for TAK Server to restart with certs..."
 sleep 45

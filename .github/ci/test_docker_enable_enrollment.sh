@@ -85,7 +85,8 @@ case "$1" in
       *State.Running*) echo true ;;
       *Mounts*) echo "$FAKE_TAK" ;;
     esac ;;
-  restart) exit 0 ;;
+  stop|restart) [ -z "${FAKE_WRITEBACK:-}" ] || cp "$FAKE_WRITEBACK" "$FAKE_TAK/CoreConfig.xml"; exit 0 ;;   # a running TAK Server writes its own copy back before it stops (ops #3054)
+  start) exit 0 ;;
   update) [ "$2" = "--restart" ] && echo "$3" > "$FAKE_TAK/.policy-$4" ;;               # docker update --restart POLICY NAME: the policy stays set
   exec)
     shift; [ "$1" = "-u" ] && shift 2
@@ -122,12 +123,12 @@ new_box() {   # a fresh fake install in $work/$1
   FAKE_LOG="$work/$1/docker.log"; : > "$FAKE_LOG"
   FAKE_NAMES="takserver-db-5.8-RELEASE-75 takserver-5.8-RELEASE-75"
   export FAKE_TAK FAKE_LOG FAKE_NAMES ENROLL_POLL_SECONDS=0
-  unset FAKE_RESTART FAKE_KEYTOOL_FAIL FAKE_MAKECERT_FAIL FAKE_CODE FAKE_CODE_USER TAK_VERIFY_USER TAK_VERIFY_PASSWORD FAKE_CERT_STATE FAKE_MISSING FAKE_KEYS_CLOSED
+  unset FAKE_WRITEBACK FAKE_RESTART FAKE_KEYTOOL_FAIL FAKE_MAKECERT_FAIL FAKE_CODE FAKE_CODE_USER TAK_VERIFY_USER TAK_VERIFY_PASSWORD FAKE_CERT_STATE FAKE_MISSING FAKE_KEYS_CLOSED
 }
 cnt() { grep -c -E -- "$2" "$work/$1/docker.log" || true; }
 run() { bash "$UPDATE" "$@" > "$work/out.txt" 2>&1; }
 
-# --- 1. an existing install gets the block, the intermediate CA and one restart; ca.pem is not moved; nothing else is touched
+# --- 1. an existing install gets the block, the intermediate CA and one stop and start; ca.pem is not moved; nothing else is touched
 new_box t1
 run --yes; rc=$?
 cfg="$work/t1/tak/CoreConfig.xml"
@@ -151,19 +152,25 @@ if [ "$(cnt t1 'exec .*makeCert\.sh ca Acme-Root-Intermediate')" -eq 1 ] && ! gr
 else
   fail "makeCert.sh ca must run once with the answer n and without MOVE_CA" "$(grep makeCert "$work/t1/docker.log")"
 fi
-if [ "$(cnt t1 '^docker restart takserver-5\.8-RELEASE-75$')" -eq 1 ]; then ok "TAK Server is restarted once, with docker restart"; else fail "expected exactly one docker restart of the TAK container" "$(grep restart "$work/t1/docker.log")"; fi
+if [ "$(cnt t1 '^docker stop takserver-5\.8-RELEASE-75$')" -eq 1 ] && [ "$(cnt t1 '^docker start takserver-5\.8-RELEASE-75$')" -eq 1 ] && [ "$(cnt t1 '^docker restart ')" -eq 0 ]; then ok "TAK Server is stopped once and started once"; else fail "expected exactly one docker stop and one docker start of the TAK container" "$(grep -E 'stop|start' "$work/t1/docker.log")"; fi
 # The one exec allowed there is pg_isready, which only asks whether PostgreSQL answers (ops #2964).
-if ! grep -vE '^docker exec -u postgres takserver-db[^ ]* pg_isready ' "$work/t1/docker.log" | grep -qE 'docker (rm|stop|kill|volume|exec .*takserver-db)' && ! grep -q 'restart takserver-db' "$work/t1/docker.log"; then ok "the database container is not touched"; else fail "the update touched the database container or removed something" "$(cat "$work/t1/docker.log")"; fi
+if ! grep -vE '^docker exec -u postgres takserver-db[^ ]* pg_isready ' "$work/t1/docker.log" | grep -qE 'docker (rm|kill|volume|exec .*takserver-db)' && ! grep -qE '(restart|stop|start) takserver-db' "$work/t1/docker.log"; then ok "the database container is not touched"; else fail "the update touched the database container or removed something" "$(cat "$work/t1/docker.log")"; fi
+
+# ops #3054: a TAK Server that has just started writes its own copy of CoreConfig.xml over an edit. The block must be there after the script.
+new_box t22; export FAKE_WRITEBACK="$work/t22/original.xml"
+run --yes; rc=$?
+unset FAKE_WRITEBACK
+if [ "$rc" -eq 0 ] && has_active_enrollment "$work/t22/tak/CoreConfig.xml"; then ok "a TAK Server that writes CoreConfig.xml back does not undo the edit (it is stopped first)"; else fail "TAK Server wrote its own copy over the edit: CoreConfig.xml was changed while it ran (exit $rc)"; fi
 
 # --- 2. a second run changes nothing
 cp "$cfg" "$work/t1/after1.xml"; : > "$work/t1/docker.log"
 run --yes; rc=$?
-if [ "$rc" -eq 0 ] && cmp -s "$cfg" "$work/t1/after1.xml" && [ "$(cnt t1 'makeCert|restart')" -eq 0 ]; then ok "a second run changes nothing (no new CA, no restart)"; else fail "the second run changed something (exit $rc)" "$(cat "$work/t1/docker.log")"; fi
+if [ "$rc" -eq 0 ] && cmp -s "$cfg" "$work/t1/after1.xml" && [ "$(cnt t1 'makeCert|^docker (restart|stop|start) ')" -eq 0 ]; then ok "a second run changes nothing (no new CA, no restart)"; else fail "the second run changed something (exit $rc)" "$(cat "$work/t1/docker.log")"; fi
 
 # --- 3. TAK Server does not come back right: the old CoreConfig.xml is put back and TAK Server restarts again
 new_box t2; export FAKE_CODE=500
 run --yes; rc=$?
-if [ "$rc" -ne 0 ] && cmp -s "$work/t2/original.xml" "$work/t2/tak/CoreConfig.xml" && [ "$(cnt t2 '^docker restart ')" -eq 2 ]; then ok "if 8446 does not come back, the old CoreConfig.xml is restored and TAK Server restarts again"; else fail "no rollback after a bad restart (exit $rc, restarts $(cnt t2 '^docker restart '))"; fi
+if [ "$rc" -ne 0 ] && cmp -s "$work/t2/original.xml" "$work/t2/tak/CoreConfig.xml" && [ "$(cnt t2 '^docker stop ')" -eq 2 ] && [ "$(cnt t2 '^docker start ')" -eq 2 ]; then ok "if 8446 does not come back, the old CoreConfig.xml is restored and TAK Server starts again"; else fail "no rollback after a bad start (exit $rc, starts $(cnt t2 '^docker start '))"; fi
 
 # --- 4. with a verify user, only HTTP 200 counts: a 401 for that user is a failure and rolls back
 # A 401 for the user is "unknown user or wrong password" (TAK Server also answers 401 without a working enrollment only when no login is sent),
@@ -171,11 +178,11 @@ if [ "$rc" -ne 0 ] && cmp -s "$work/t2/original.xml" "$work/t2/tak/CoreConfig.xm
 # or no answer still rolls back.
 new_box t3; export FAKE_CODE_USER=401 TAK_VERIFY_PASSWORD=pw
 run --yes --verify-user nobody; rc=$?
-if [ "$rc" -eq 0 ] && has_active_enrollment "$work/t3/tak/CoreConfig.xml" && [ "$(cnt t3 '^docker restart ')" -eq 1 ]; then ok "--verify-user: a 401 for the user keeps enrollment on (one restart, no rollback)"; else fail "--verify-user with a 401 undid enrollment or failed (exit $rc, restarts $(cnt t3 '^docker restart '))" "$(tail -n 5 "$work/out.txt")"; fi
+if [ "$rc" -eq 0 ] && has_active_enrollment "$work/t3/tak/CoreConfig.xml" && [ "$(cnt t3 '^docker start ')" -eq 1 ]; then ok "--verify-user: a 401 for the user keeps enrollment on (one start, no rollback)"; else fail "--verify-user with a 401 undid enrollment or failed (exit $rc, starts $(cnt t3 '^docker start '))" "$(tail -n 5 "$work/out.txt")"; fi
 if grep -q 'answered 401 for nobody' "$work/out.txt" && grep -q 'check the user name and password' "$work/out.txt" && grep -q 'enrollment itself is on' "$work/out.txt" && ! grep -qiE 'enrollment works|sign-in .*is on' "$work/out.txt"; then ok "--verify-user: the 401 message names the user, says to check user name and password, says enrollment is on, and does not claim it is proven"; else fail "the 401 message is wrong" "$(tail -n 8 "$work/out.txt")"; fi
 new_box t3b; export FAKE_CODE_USER=500 TAK_VERIFY_PASSWORD=pw
 run --yes --verify-user bob; rc=$?
-if [ "$rc" -ne 0 ] && cmp -s "$work/t3b/original.xml" "$work/t3b/tak/CoreConfig.xml" && [ "$(cnt t3b '^docker restart ')" -eq 2 ]; then ok "--verify-user: a 500 for the user (CertificateSigning missing) still rolls back"; else fail "--verify-user with a 500 did not roll back (exit $rc)"; fi
+if [ "$rc" -ne 0 ] && cmp -s "$work/t3b/original.xml" "$work/t3b/tak/CoreConfig.xml" && [ "$(cnt t3b '^docker start ')" -eq 2 ]; then ok "--verify-user: a 500 for the user (CertificateSigning missing) still rolls back"; else fail "--verify-user with a 500 did not roll back (exit $rc)"; fi
 new_box t3c; export FAKE_CODE_USER=000 TAK_VERIFY_PASSWORD=pw
 run --yes --verify-user bob; rc=$?
 if [ "$rc" -ne 0 ] && cmp -s "$work/t3c/original.xml" "$work/t3c/tak/CoreConfig.xml"; then ok "--verify-user: no answer from 8446 still rolls back"; else fail "--verify-user with no answer did not roll back (exit $rc)"; fi
@@ -196,16 +203,16 @@ if ! grep -qiE 'sign-in .*is on|enrollment works' "$work/out.txt" && grep -q 'No
 # --- 5. things that must stop before any change
 new_box t6; export FAKE_KEYTOOL_FAIL=1
 run --yes; rc=$?
-if [ "$rc" -ne 0 ] && cmp -s "$work/t6/original.xml" "$work/t6/tak/CoreConfig.xml" && [ "$(cnt t6 '^docker restart ')" -eq 0 ]; then ok "a signing keystore that does not open stops the update before CoreConfig.xml changes"; else fail "a bad keystore did not stop the update (exit $rc)"; fi
+if [ "$rc" -ne 0 ] && cmp -s "$work/t6/original.xml" "$work/t6/tak/CoreConfig.xml" && [ "$(cnt t6 '^docker (restart|stop|start) ')" -eq 0 ]; then ok "a signing keystore that does not open stops the update before CoreConfig.xml changes"; else fail "a bad keystore did not stop the update (exit $rc)"; fi
 new_box t7; export FAKE_MAKECERT_FAIL=1
 run --yes; rc=$?
-if [ "$rc" -ne 0 ] && cmp -s "$work/t7/original.xml" "$work/t7/tak/CoreConfig.xml" && [ "$(cnt t7 '^docker restart ')" -eq 0 ] && grep -q 'Permission denied' "$work/out.txt"; then ok "a failed makeCert.sh stops the update, shows why and leaves CoreConfig.xml alone"; else fail "a failed makeCert.sh was not handled (exit $rc)" "$(tail -n 5 "$work/out.txt")"; fi
+if [ "$rc" -ne 0 ] && cmp -s "$work/t7/original.xml" "$work/t7/tak/CoreConfig.xml" && [ "$(cnt t7 '^docker (restart|stop|start) ')" -eq 0 ] && grep -q 'Permission denied' "$work/out.txt"; then ok "a failed makeCert.sh stops the update, shows why and leaves CoreConfig.xml alone"; else fail "a failed makeCert.sh was not handled (exit $rc)" "$(tail -n 5 "$work/out.txt")"; fi
 new_box t8; FAKE_NAMES="takserver-5.8-RELEASE-75 takserver-5.7-RELEASE-43 takserver-db-5.8-RELEASE-75"; export FAKE_NAMES
 run --yes; rc=$?
 if [ "$rc" -ne 0 ] && cmp -s "$work/t8/original.xml" "$work/t8/tak/CoreConfig.xml" && grep -q -- '--container' "$work/out.txt"; then ok "two TAK Server containers: it asks for --container and changes nothing"; else fail "two containers were not refused (exit $rc)"; fi
 new_box t9
 bash "$UPDATE" < <(echo n) > "$work/out.txt" 2>&1; rc=$?
-if [ "$rc" -ne 0 ] && cmp -s "$work/t9/original.xml" "$work/t9/tak/CoreConfig.xml" && [ "$(cnt t9 '^docker restart ')" -eq 0 ]; then ok "answering no at the question changes nothing"; else fail "answering no still changed something (exit $rc)"; fi
+if [ "$rc" -ne 0 ] && cmp -s "$work/t9/original.xml" "$work/t9/tak/CoreConfig.xml" && [ "$(cnt t9 '^docker (restart|stop|start) ')" -eq 0 ]; then ok "answering no at the question changes nothing"; else fail "answering no still changed something (exit $rc)"; fi
 
 # --- 6. what v1.0.2 also fixes for an old install (ops #753): the cert folder, and the health list. They run when enrollment is already on.
 mk_health() {   # a hardened-bundle health folder under box $1: both lists name a file the image does not ship
@@ -219,7 +226,7 @@ new_box t10; mk_health t10
 cp "$work/t10/tak/CoreConfig.xml" "$work/t10/enrolled.xml"; enable_enrollment "$work/t10/tak/CoreConfig.xml" Acme-Root-Intermediate Acme Ops; cp "$work/t10/tak/CoreConfig.xml" "$work/t10/enrolled.xml"
 export FAKE_CERT_STATE="1000 1000 755" FAKE_MISSING="/usr/share/crypto-policies/back-ends/LEGACY/openssl.config"
 run --yes; rc=$?
-if [ "$rc" -eq 0 ] && cmp -s "$work/t10/enrolled.xml" "$work/t10/tak/CoreConfig.xml" && [ "$(cnt t10 'makeCert|^docker restart')" -eq 0 ]; then ok "enrollment already on: the script still runs, and changes neither CoreConfig.xml nor restarts anything"; else fail "an install with enrollment already on was changed or refused (exit $rc)" "$(tail -n 6 "$work/out.txt")"; fi
+if [ "$rc" -eq 0 ] && cmp -s "$work/t10/enrolled.xml" "$work/t10/tak/CoreConfig.xml" && [ "$(cnt t10 'makeCert|^docker (restart|stop|start) ')" -eq 0 ]; then ok "enrollment already on: the script still runs, and changes neither CoreConfig.xml nor restarts anything"; else fail "an install with enrollment already on was changed or refused (exit $rc)" "$(tail -n 6 "$work/out.txt")"; fi
 if grep -qE 'exec -u root takserver-5\.8-RELEASE-75 bash -c chown -R 1000:0 /opt/tak/certs/files/ && chmod g\+rwx /opt/tak/certs/files/' "$work/t10/docker.log"; then ok "old install (certs/files 1000:1000 755): the folder is set to the same owner, group 0, group-writable"; else fail "certs/files was not set to 1000:0 with group write" "$(grep -E 'chown|stat' "$work/t10/docker.log")"; fi
 for n in takserver takserver-db; do
   l="$work/t10/tak/health/$n/critical_file_list.txt"
@@ -261,10 +268,10 @@ else
   run --yes; rc=$?
   chmod 755 "$work/t14/tak"; chmod 644 "$work/t14/tak/CoreConfig.xml"
   if [ "$rc" -ne 0 ] && cmp -s "$work/t14/original.xml" "$work/t14/tak/CoreConfig.xml" && ! ls "$work"/t14/tak/CoreConfig.xml.before-enrollment-* >/dev/null 2>&1 \
-     && [ "$(cnt t14 'makeCert|^docker restart')" -eq 0 ]; then
+     && [ "$(cnt t14 'makeCert|^docker (restart|stop|start) ')" -eq 0 ]; then
     ok "a tak folder this user cannot write: the script stops before the intermediate CA, any change or any restart"
   else
-    fail "a read-only tak folder was not stopped cleanly (exit $rc)" "$(tail -n 6 "$work/out.txt")" "$(grep -E 'makeCert|restart' "$work/t14/docker.log")"
+    fail "a read-only tak folder was not stopped cleanly (exit $rc)" "$(tail -n 6 "$work/out.txt")" "$(grep -E 'makeCert|restart|stop|start' "$work/t14/docker.log")"
   fi
   if grep -q 'sudo ./docker/tak-docker-enable-enrollment.sh' "$work/out.txt" && ! grep -q 'Permission denied' "$work/out.txt"; then
     ok "the message tells the user to run it with sudo (and is not a bare Permission denied)"
@@ -287,7 +294,7 @@ if [ "$rc" -eq 0 ] && [ "$(cnt t20 '^docker update --restart unless-stopped taks
 else
   fail "restart policy: expected one docker update --restart unless-stopped for each container (exit $rc)" "$(grep -E 'update|inspect' "$work/t20/docker.log")"
 fi
-if ! grep -qE '^docker (restart takserver-db|stop|kill|rm)' "$work/t20/docker.log"; then ok "restart policy: the change needs no restart and stops nothing"; else fail "restart policy: the change stopped or restarted something" "$(cat "$work/t20/docker.log")"; fi
+if ! grep -qE '^docker (restart takserver-db|stop takserver-db|kill|rm)' "$work/t20/docker.log"; then ok "restart policy: the change needs no restart and stops nothing"; else fail "restart policy: the change stopped or restarted something" "$(cat "$work/t20/docker.log")"; fi
 : > "$work/t20/docker.log"
 run --yes; rc=$?
 if [ "$rc" -eq 0 ] && [ "$(cnt t20 '^docker update')" -eq 0 ]; then ok "restart policy: a second run (policy already set) changes nothing"; else fail "restart policy: a container that has a policy was updated again (exit $rc)" "$(grep update "$work/t20/docker.log")"; fi

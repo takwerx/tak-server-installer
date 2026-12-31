@@ -12,8 +12,8 @@
 #      WITHOUT moving ca.pem, so certificates you make later with makeCert.sh are signed exactly as before
 #   2. adds the <certificateSigning> block to tak/CoreConfig.xml (a copy of the old file is kept beside it) and points the
 #      truststore at the one that holds the root and the intermediate (your existing certificates stay trusted)
-#   3. restarts the TAK Server container (about a minute) and checks that 8446 answers; if it does not, it puts the old
-#      CoreConfig.xml back and restarts again (with --verify-user, an HTTP 401 is not a reason to undo: it means the user name or
+#   3. stops the TAK Server container for step 2 and starts it again (about a minute), then checks that 8446 answers; if it does not,
+#      it puts the old CoreConfig.xml back the same way (with --verify-user, an HTTP 401 is not a reason to undo: it means the user name or
 #      password is wrong, so the change stays and the script says to check them)
 #
 # It also brings an old install in line with the current installer in five more ways (they run even when enrollment is already on, and are safe to repeat):
@@ -577,19 +577,22 @@ main() {
     $DOCKER exec "$CONTAINER" keytool -list -keystore "/opt/tak/certs/files/${ICA}-signing.jks" -storepass atakatak > /dev/null 2>&1 \
         || { err "The signing keystore ${ICA}-signing.jks does not open with the password atakatak. CoreConfig.xml was not changed."; return 1; }
 
-    # --- 2. CoreConfig.xml (old file kept beside it)
+    # --- 2. CoreConfig.xml (old file kept beside it). Only while TAK Server is stopped: a TAK Server that has just started writes its
+    # own copy of the file over the edit (ops #3054).
     local BACKUP
     BACKUP="${CFG}.before-enrollment-$(date +%Y%m%d-%H%M%S)"
-    cp -p "$CFG" "$BACKUP"
+    log "Stopping TAK Server..."
+    $DOCKER stop "$CONTAINER" > /dev/null
+    cp -p "$CFG" "$BACKUP" || { $DOCKER start "$CONTAINER" > /dev/null; return 1; }
     log "Kept the old config: $BACKUP"
-    enable_enrollment "$CFG" "$ICA" "$ORG" "$OU" || { cp -p "$BACKUP" "$CFG"; return 1; }
+    enable_enrollment "$CFG" "$ICA" "$ORG" "$OU" || { cp -p "$BACKUP" "$CFG"; $DOCKER start "$CONTAINER" > /dev/null; return 1; }
     if ! grep -q "files/truststore-${ICA}.jks" "$CFG"; then
         warn "The truststore line in CoreConfig.xml is not the standard one, so it was left alone. Certificates TAK Server signs are still accepted if your truststore holds the root CA."
     fi
 
-    # --- 3. restart and check
-    log "Restarting TAK Server..."
-    $DOCKER restart "$CONTAINER" > /dev/null
+    # --- 3. start and check
+    log "Starting TAK Server..."
+    $DOCKER start "$CONTAINER" > /dev/null
     if wait_for_enrollment; then
         if [ -n "${TAK_VERIFY_USER:-}" ]; then
             log "8446 /Marti/api/tls/config answers HTTP 200 for ${TAK_VERIFY_USER}. ATAK sign-in with a username and password is on."
@@ -614,8 +617,9 @@ main() {
         return 0
     fi
     err "After the restart 8446 answered HTTP ${LAST_CODE:-none}, not what a working enrollment gives. Putting the old CoreConfig.xml back."
+    $DOCKER stop "$CONTAINER" > /dev/null
     cp -p "$BACKUP" "$CFG"
-    $DOCKER restart "$CONTAINER" > /dev/null
+    $DOCKER start "$CONTAINER" > /dev/null
     err "The old config is back and TAK Server is restarting. Look at: docker logs $CONTAINER   and   $TAK_DIR/logs/takserver-api.log"
     return 1
 }
