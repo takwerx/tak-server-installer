@@ -421,6 +421,22 @@ docker compose up -d
 
 `docker/docker-compose.yml` in this repo defines a shared network and DB alias **`tak-database`** so hostnames match the usual Docker guide expectations. With the standard (non-hardened) images the database lives inside the DB container, not in the `tak-db-data` volume: use `docker compose stop` / `start`, not `down`, and see **Database port (5432)** below before changing the DB service.
 
+The hardened TAK Server image has a health check that signs in to 8443 with the admin certificate. The Compose file gives it the certificate name `admin` and the password `atakatak`, which are what the install script uses. If yours differ, put them in a file named `.env` next to `docker-compose.yml`, with single quotes around each value:
+
+```
+ADMIN_CERT_NAME='your-admin-cert-name'
+ADMIN_CERT_PASS='your-password'
+```
+
+If you already run TAK Server with an older copy of this Compose file, `docker ps` never shows it as healthy. Copy the new file over the old one and recreate only the TAK Server container:
+
+```bash
+export VERSION="$(cat tak/version.txt)"
+docker compose up -d --no-deps takserver
+```
+
+`--no-deps` leaves the database container as it is. TAK Server restarts, so connected users drop for a few minutes.
+
 ### Differences from native Rocky/Ubuntu scripts
 
 - Uses the **Docker ZIP**, not RPM/DEB.

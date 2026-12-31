@@ -35,6 +35,10 @@ services:
         condition: service_healthy
     volumes:
       - ./tak:/opt/tak:z
+    # The hardened image's health check signs in to 8443 with these (DEPLOYMENT-GUIDE.md, "Compose").
+    environment:
+      - ADMIN_CERT_NAME=${ADMIN_CERT_NAME:-admin}
+      - ADMIN_CERT_PASS=${ADMIN_CERT_PASS:-atakatak}
     # 8089 (clients), 8443 (admin, needs a client certificate) and 8446 (enrollment) are open on every interface.
     # 8444 and 9000/9001 are federation ports: loopback only unless you set TAK_FED_BIND=0.0.0.0
     # (then also allow them in the firewall step, see docker/tak-docker-firewall.sh).
