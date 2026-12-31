@@ -152,7 +152,8 @@ else
   fail "makeCert.sh ca must run once with the answer n and without MOVE_CA" "$(grep makeCert "$work/t1/docker.log")"
 fi
 if [ "$(cnt t1 '^docker restart takserver-5\.8-RELEASE-75$')" -eq 1 ]; then ok "TAK Server is restarted once, with docker restart"; else fail "expected exactly one docker restart of the TAK container" "$(grep restart "$work/t1/docker.log")"; fi
-if ! grep -qE 'docker (rm|stop|kill|volume|exec .*takserver-db)' "$work/t1/docker.log" && ! grep -q 'restart takserver-db' "$work/t1/docker.log"; then ok "the database container is not touched"; else fail "the update touched the database container or removed something" "$(cat "$work/t1/docker.log")"; fi
+# The one exec allowed there is pg_isready, which only asks whether PostgreSQL answers (ops #2964).
+if ! grep -vE '^docker exec -u postgres takserver-db[^ ]* pg_isready ' "$work/t1/docker.log" | grep -qE 'docker (rm|stop|kill|volume|exec .*takserver-db)' && ! grep -q 'restart takserver-db' "$work/t1/docker.log"; then ok "the database container is not touched"; else fail "the update touched the database container or removed something" "$(cat "$work/t1/docker.log")"; fi
 
 # --- 2. a second run changes nothing
 cp "$cfg" "$work/t1/after1.xml"; : > "$work/t1/docker.log"

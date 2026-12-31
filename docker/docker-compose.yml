@@ -13,6 +13,10 @@ services:
     volumes:
       - ./tak:/opt/tak:z
       - tak-db-data:/var/lib/postgresql/data
+    # PostgreSQL's lock files must not outlive the container: after a reboot a stale one stops PostgreSQL from starting (ops #2964).
+    tmpfs:
+      - /run/postgresql:mode=1777
+      - /tmp
     # TAK Server reaches the DB over tak-net; publish on loopback only (host psql/backups).
     ports:
       - "127.0.0.1:5432:5432"

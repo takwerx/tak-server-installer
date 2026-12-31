@@ -421,6 +421,8 @@ docker compose up -d
 
 `docker/docker-compose.yml` in this repo defines a shared network and DB alias **`tak-database`** so hostnames match the usual Docker guide expectations. With the standard (non-hardened) images the database lives inside the DB container, not in the `tak-db-data` volume: use `docker compose stop` / `start`, not `down`, and see **Database port (5432)** below before changing the DB service.
 
+The compose file keeps PostgreSQL's lock files on a temporary filesystem, so a stale one cannot stop the database after a reboot. A container that exists gets this only when Compose recreates it. With the standard (non-hardened) images, do **not** recreate the DB container: run `./docker/tak-docker-enable-enrollment.sh` once from the repo instead, which fixes the start-up script in `tak/`.
+
 The hardened TAK Server image has a health check that signs in to 8443 with the admin certificate. The Compose file gives it the certificate name `admin` and the password `atakatak`, which are what the install script uses. If yours differ, put them in a file named `.env` next to `docker-compose.yml`, with single quotes around each value:
 
 ```
@@ -559,7 +561,9 @@ It asks once before stopping TAK Server; `--yes` skips the question and `--force
 
 **If you updated with an older copy of this script** and your database container had the restart policy `always`, the kept old container can start again after a reboot, on the same data as the new one. Run the new script once: it sets the restart policy of kept containers to `no`, also when the database is already up to date. If one of them is running, the script stops there and prints the commands to run.
 
-It changes nothing, and says so, when:
+**PostgreSQL down after a reboot.** An install made before v1.0.7 can show both containers running while the database inside does not start: its log says `lock file "/run/postgresql/.s.PGSQL.5432.lock" already exists`. Run `git pull`, then `sudo ./docker/tak-docker-enable-enrollment.sh` (or `./docker/tak-docker-update-db.sh`) once. It fixes the start-up script in `tak/` and restarts the database and TAK Server. No data changes.
+
+It does not replace the database container, and says so, when:
 
 - the data lives **inside** the database container (standard 5.6/5.7 bundles): a new container would start empty. Take a backup with `docker exec -u postgres takserver-db-<VERSION> pg_dumpall > tak-db-backup.sql` and keep the install as it is. A tested update path for these installs is not available yet.
 - the install was made with **Docker Compose**: Compose would put the old container back. Rebuild the image with `docker build --pull --no-cache` from the bundle folder and recreate the `takserver-db` service by hand, keeping the data volume.

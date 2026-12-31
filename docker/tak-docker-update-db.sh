@@ -8,6 +8,9 @@
 # image, checks that it really carries a newer PostgreSQL, and swaps the database container onto it. The data stays where it is.
 #
 # What it does:
+#   0. makes PostgreSQL start again after a reboot (a stale lock file in the database container stopped it): it adds one line to
+#      tak/db-utils/configureInDocker.sh, and if PostgreSQL is down now, restarts the database and TAK Server. This happens even when
+#      there is no newer PostgreSQL.
 #   1. rebuilds the database image from the bundle's own Dockerfile with --pull --no-cache (same patches as the installer), under a
 #      temporary name. Nothing on the running install changes during the build (it takes a few minutes).
 #   2. stops there if the new image has the same PostgreSQL version as the running database ("Already up to date"), unless --force.
@@ -38,6 +41,117 @@ NC='\033[0m'
 log()  { echo -e "${GRN}[+]${NC} $1"; }
 warn() { echo -e "${YEL}[!]${NC} $1"; }
 err()  { echo -e "${RED}[ERROR]${NC} $1" >&2; }
+
+# Copies (as_root and stale_db_lock are copied from tak-docker-install.sh, stuck_db is in tak-docker-enable-enrollment.sh too; the CI
+# check .github/ci/test_docker_stale_lock.sh fails if the copies differ)
+# BEGIN as_root
+# Run a command as root: directly when the script already runs as root, through sudo otherwise.
+# Needed for ownership changes (chown/chgrp to another user or group), which a normal user cannot make.
+as_root() {
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
+# END as_root
+# BEGIN stale_db_lock
+# A reboot or "docker restart" does not stop PostgreSQL first, so its socket lock file stays in the database container. At the next
+# start PostgreSQL gets the same small process numbers again, takes the file for a second server and does not start (ops #2964).
+# Every database container runs db-utils/configureInDocker.sh from the folder mounted at /opt/tak, old containers too, so the clean-up
+# goes into that file. The line acts only as process 1, which means a new container start: no PostgreSQL can be running there yet.
+# The same block is in docker/tak-docker-update-db.sh and docker/tak-docker-enable-enrollment.sh (the CI check
+# .github/ci/test_docker_stale_lock.sh fails if the copies differ). Argument: the folder mounted at /opt/tak. Safe to run again.
+guard_stale_db_lock() {
+    local script="$1/db-utils/configureInDocker.sh" tmp="" line run=""
+    # shellcheck disable=SC2016  # the line is written into the script as it is
+    line='[ "$$" != 1 ] || rm -f /run/postgresql/.s.PGSQL.*.lock /tmp/.s.PGSQL.*.lock  # stale-db-lock (ops #2964)'
+    if [ ! -f "$script" ]; then
+        warn "No $script: the guard against a stale PostgreSQL lock file was not added."
+        return 0
+    fi
+    if grep -qF 'stale-db-lock' "$script" 2>/dev/null; then
+        accept_guarded_script "$1" "$line"
+        return
+    fi
+    # Written into the same file, so its owner, group and mode stay. sudo only when this user cannot write it.
+    [ -w "$script" ] || run=as_root
+    # head and tail keep every other byte, also a missing newline at the end: the health check's checksum depends on it.
+    if tmp=$(mktemp -d) && $run cat "$script" > "$tmp/old" \
+        && if head -n 1 "$tmp/old" | grep -q '^#!'; then
+               { head -n 1 "$tmp/old"; printf '%s\n' "$line"; tail -n +2 "$tmp/old"; } > "$tmp/new"
+           else
+               { printf '%s\n' "$line"; cat "$tmp/old"; } > "$tmp/new"
+           fi \
+        && grep -qF 'stale-db-lock' "$tmp/new" && bash -n "$tmp/new"; then
+        if $run tee "$script" < "$tmp/new" > /dev/null; then
+            rm -rf "$tmp"
+            log "Added the stale lock guard to $script (PostgreSQL starts again after a reboot)."
+            accept_guarded_script "$1" "$line"
+            return
+        fi
+        $run tee "$script" < "$tmp/old" > /dev/null
+    fi
+    rm -rf "$tmp"
+    err "Could not add the stale lock guard to $script, so PostgreSQL may not start after a reboot. Run this script again with sudo."
+    return 1
+}
+# The hardened TAK Server health check compares the script with a saved checksum, so a box that saved it before the guard shows
+# "unhealthy". Replace that checksum only if it is the checksum of this file without the guard line: any other change stays flagged.
+accept_guarded_script() {
+    local script="$1/db-utils/configureInDocker.sh" list tmp old new run entry='[ *]/opt/tak/db-utils/configureInDocker\.sh'
+    tmp=$(mktemp -d) || return 1
+    if [ "$(sed -n 2p "$script")" = "$2" ]; then
+        { head -n 1 "$script"; tail -n +3 "$script"; } > "$tmp/plain"
+    elif [ "$(sed -n 1p "$script")" = "$2" ]; then
+        tail -n +2 "$script" > "$tmp/plain"
+    else
+        rm -rf "$tmp"
+        return 0
+    fi
+    old=$(sha256sum < "$tmp/plain" | cut -d ' ' -f 1)
+    new=$(sha256sum < "$script" | cut -d ' ' -f 1)
+    for list in "$1"/health/*/critical_file_checksums.txt; do
+        grep -q "^$old $entry\$" "$list" 2>/dev/null || continue
+        run=""
+        [ -w "$list" ] || run=as_root
+        if ! { sed "s|^$old\( $entry\)\$|$new\1|" "$list" > "$tmp/list" && $run tee "$list" < "$tmp/list" > /dev/null; }; then
+            rm -rf "$tmp"
+            err "Could not update $list, so TAK Server may show unhealthy. Run this script again with sudo."
+            return 1
+        fi
+        log "Updated the saved checksum in $list."
+    done
+    rm -rf "$tmp"
+}
+# END stale_db_lock
+# BEGIN stuck_db
+# A database container can be "Up" while PostgreSQL inside it is not (ops #2964): restart it, then TAK Server, which could not
+# connect. Run after guard_stale_db_lock, or the restart finds the same lock file. Arguments: DB_CONTAINER TAK_CONTAINER.
+restart_stuck_db() {
+    local db="$1" tak="$2" rc waited=0 step="${STUCK_DB_POLL_SECONDS:-5}"
+    [ "$($DOCKER inspect -f '{{.State.Running}}' "$db" 2>/dev/null)" = "true" ] || return 0
+    # pg_isready: 0 = answers, 1 = starting or recovering, 2 = no answer. Only "no answer" for a minute counts as stuck.
+    while :; do
+        rc=0; $DOCKER exec -u postgres "$db" pg_isready -q -h localhost > /dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 2 ] || return 0
+        [ "$waited" -lt 12 ] || break
+        sleep "$step"; waited=$((waited + 1))
+    done
+    warn "PostgreSQL does not run in $db. Restarting it, then TAK Server."
+    $DOCKER restart "$db" > /dev/null || { err "Could not restart $db. Look at: docker logs $db"; return 1; }
+    waited=0
+    while ! $DOCKER exec -u postgres "$db" pg_isready -q -h localhost > /dev/null 2>&1; do
+        [ "$waited" -lt 36 ] || { err "PostgreSQL still does not answer in $db. Look at: docker logs $db and the PostgreSQL log in the database folder."; return 1; }
+        sleep "$step"; waited=$((waited + 1))
+    done
+    log "PostgreSQL answers again."
+    if [ "$($DOCKER inspect -f '{{.State.Running}}' "$tak" 2>/dev/null)" = "true" ]; then
+        $DOCKER restart "$tak" > /dev/null || warn "Could not restart $tak. Do it by hand: docker restart $tak"
+    fi
+    return 0
+}
+# END stuck_db
 
 # Copy of the block in tak-docker-install.sh: both scripts must prepare the DB Dockerfile the same way (the CI check
 # .github/ci/test_docker_update_db.sh fails if the two copies differ).
@@ -262,7 +376,7 @@ main() {
             --db-loopback) DB_PORT_MODE=loopback ;;
             --keep-db-port) DB_PORT_MODE=keep ;;
             --container) CONTAINER="${2:-}"; shift ;;
-            -h|--help) sed -n 2,32p "$0"; return 0 ;;
+            -h|--help) sed -n 2,35p "$0"; return 0 ;;
             *) err "Unknown option: $1 (see --help)"; return 2 ;;
         esac
         shift
@@ -289,6 +403,11 @@ main() {
     local TAK="$CONTAINER" VERSION DB
     VERSION="${TAK#takserver-}"
     DB="takserver-db-${VERSION}"
+    # First, before anything that can stop this script: a reboot must not leave PostgreSQL down (ops #2964), whether or not there is
+    # a newer PostgreSQL build today.
+    local DB_TAK
+    DB_TAK=$($DOCKER inspect -f '{{range .Mounts}}{{if eq .Destination "/opt/tak"}}{{.Source}}{{end}}{{end}}' "$DB" 2>/dev/null) || DB_TAK=""
+    if [ -n "$DB_TAK" ]; then guard_stale_db_lock "$DB_TAK" || return 1; fi
     if [ "$($DOCKER inspect -f '{{.State.Running}}' "$DB" 2>/dev/null)" != "true" ]; then
         err "The database container $DB is not running. Start it first: docker start $DB"
         return 1
@@ -296,6 +415,7 @@ main() {
     if [ -n "$($DOCKER inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$DB" 2>/dev/null)" ]; then
         err "$DB was made by Docker Compose. This script does not change Compose installs: Compose would put the old container back."
         echo "  Rebuild the image and recreate the service by hand: see 'Database image and PostgreSQL updates' in DEPLOYMENT-GUIDE.md." >&2
+        echo "  If PostgreSQL does not run in it after a reboot, restart it: docker restart $DB" >&2
         return 1
     fi
 
@@ -318,6 +438,7 @@ main() {
         echo "  docker stop$running && docker restart $DB $TAK" >&2
         return 1
     fi
+    restart_stuck_db "$DB" "$TAK" || return 1
 
     # --- the bundle folder: the folder mounted at /opt/tak sits inside it, next to docker/ with the Dockerfiles
     local TAK_DIR BUNDLE_DIR
