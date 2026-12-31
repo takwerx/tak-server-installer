@@ -338,6 +338,16 @@ roll_back() {
     return 0
 }
 
+# Docker takes the network away from a container whose start failed because its port was taken, and later starts do not bring
+# it back (ops #3084). Prints the command that does, or nothing when the container still has its network.
+db_network_connect() {
+    [ -z "$($DOCKER inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$1" 2>/dev/null)" ] || return 0
+    local net
+    net=$($DOCKER inspect -f '{{.HostConfig.NetworkMode}}' "$1" 2>/dev/null)
+    case "$net" in ''|default|bridge|host|none|container:*) return 0 ;; esac
+    echo "docker network connect --alias tak-database $net $1"
+}
+
 # >>> db-port-loopback (ops #2487; tested by .github/ci/test_docker_update_db.sh)
 # The database port rule of an old install is copied to the new container. PORTS is one "HostIp:HostPort:ContainerPort/proto" per line
 # (an empty HostIp means every interface). db_port_exposed prints the lines for container port 5432 whose HostIp is not loopback.
@@ -408,18 +418,12 @@ main() {
     local DB_TAK
     DB_TAK=$($DOCKER inspect -f '{{range .Mounts}}{{if eq .Destination "/opt/tak"}}{{.Source}}{{end}}{{end}}' "$DB" 2>/dev/null) || DB_TAK=""
     if [ -n "$DB_TAK" ]; then guard_stale_db_lock "$DB_TAK" || return 1; fi
-    if [ "$($DOCKER inspect -f '{{.State.Running}}' "$DB" 2>/dev/null)" != "true" ]; then
-        err "The database container $DB is not running. Start it first: docker start $DB"
-        return 1
-    fi
-    if [ -n "$($DOCKER inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$DB" 2>/dev/null)" ]; then
-        err "$DB was made by Docker Compose. This script does not change Compose installs: Compose would put the old container back."
-        echo "  Rebuild the image and recreate the service by hand: see 'Database image and PostgreSQL updates' in DEPLOYMENT-GUIDE.md." >&2
-        echo "  If PostgreSQL does not run in it after a reboot, restart it: docker restart $DB" >&2
-        return 1
-    fi
+    local DB_UP CONNECT
+    DB_UP=$($DOCKER inspect -f '{{.State.Running}}' "$DB" 2>/dev/null)
+    CONNECT=$(db_network_connect "$DB")
 
-    # --- containers that an earlier run kept (or a manual "go back" renamed) use the same data folder as $DB: none may start at boot
+    # --- containers that an earlier run kept (or a manual "go back" renamed) use the same data folder as $DB: none may start at boot.
+    # Before the "not running" check: "docker start $DB" next to a running one would put two database servers on the data.
     local kept running=""
     for kept in $($DOCKER ps -a --format '{{.Names}}' | grep -E "^${DB}-(pre-pgupdate-[0-9-]+|new)\$" || true); do
         case "$($DOCKER inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$kept" 2>/dev/null)" in
@@ -432,10 +436,26 @@ main() {
         esac
         [ "$($DOCKER inspect -f '{{.State.Running}}' "$kept" 2>/dev/null)" != "true" ] || running="$running $kept"
     done
-    if [ -n "$running" ]; then
-        err "A second database server runs on the same data as $DB:$running"
+    # DB_UP is empty when there is no $DB container at all: then there is nothing to restart, so the message below stays.
+    if [ -n "$running" ] && [ -n "$DB_UP" ]; then
+        err "A kept database server runs on the same data as $DB:$running"
         echo "  This can damage the data. Stop it, restart the real one, then run this again:" >&2
-        echo "  docker stop$running && docker restart $DB $TAK" >&2
+        echo "  docker stop$running && ${CONNECT:+$CONNECT && }docker restart $DB $TAK" >&2
+        return 1
+    fi
+    if [ "$DB_UP" != "true" ]; then
+        err "The database container $DB is not running. Start it first: ${CONNECT:+$CONNECT && }docker start $DB"
+        return 1
+    fi
+    if [ -n "$($DOCKER inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$DB" 2>/dev/null)" ]; then
+        err "$DB was made by Docker Compose. This script does not change Compose installs: Compose would put the old container back."
+        echo "  Rebuild the image and recreate the service by hand: see 'Database image and PostgreSQL updates' in DEPLOYMENT-GUIDE.md." >&2
+        echo "  If PostgreSQL does not run in it after a reboot, restart it: docker restart $DB" >&2
+        return 1
+    fi
+    if [ -n "$CONNECT" ]; then
+        err "$DB has no Docker network, so TAK Server cannot reach it. Give it back, then run this again:"
+        echo "  $CONNECT && docker restart $DB $TAK" >&2
         return 1
     fi
     restart_stuck_db "$DB" "$TAK" || return 1
